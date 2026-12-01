@@ -13,18 +13,17 @@
 ==========================================================================*/
 
 // vtkITK includes
+#include "vtkITKImageIOUtilities.h"
 #include "vtkITKImageWriter.h"
 
 // VTK includes
 #include <vtkErrorCode.h>
 #include <vtkFloatArray.h>
-#include <vtkImageExport.h>
-#include <vtkImageFlip.h>
 #include <vtkInformation.h>
 #include <vtkInformationVector.h>
-#include <vtkITKUtility.h>
 #include <vtkNew.h>
 #include <vtkPointData.h>
+#include <vtkSmartPointer.h>
 #include <vtkStreamingDemandDrivenPipeline.h>
 #include <vtkVersion.h>
 
@@ -36,26 +35,26 @@
 #include <vtksys/SystemTools.hxx>
 
 // ITK includes
-#include <itkDiffusionTensor3D.h>
-#include <itkImageFileWriter.h>
 #include <itkMetaDataDictionary.h>
 #include <itkMetaDataObject.h>
 #include <itkMetaDataObjectBase.h>
-#include <itkVTKImageImport.h>
 
 vtkStandardNewMacro(vtkITKImageWriter);
 
-// helper function
-template <class TPixelType, int Dimension>
+namespace
+{
+//----------------------------------------------------------------------------
+/// Write the image using ITK image IO.
+/// If dimension is 2 then only the first slice of the image is written.
 void ITKWriteVTKImage(vtkITKImageWriter* self,
                       vtkImageData* inputImage,
                       char* fileName,
                       vtkMatrix4x4* rasToIjkMatrix,
+                      unsigned int dimension,
+                      itk::IOPixelEnum pixelType,
                       vtkMatrix4x4* measurementFrameMatrix = nullptr,
                       int voxelVectorType = vtkITKImageWriter::VoxelVectorTypeUndefined)
 {
-  typedef itk::Image<TPixelType, Dimension> ImageType;
-
   vtkNew<vtkMatrix4x4> ijkToRasMatrix;
 
   if (rasToIjkMatrix == nullptr)
@@ -68,9 +67,8 @@ void ITKWriteVTKImage(vtkITKImageWriter* self,
   }
   ijkToRasMatrix->Transpose();
 
-  typename ImageType::DirectionType direction;
-  typename ImageType::PointType origin;
-  direction.SetIdentity();
+  double direction[3][3] = { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 } };
+  double origin[3] = { 0.0, 0.0, 0.0 };
 
   double mag[3] = { 0.0 };
   for (int i = 0; i < 3; i++)
@@ -106,12 +104,12 @@ void ITKWriteVTKImage(vtkITKImageWriter* self,
   vtkNew<vtkMatrix4x4> ijkToLpsMatrix;
   vtkMatrix4x4::Multiply4x4(ijkToRasMatrix, rasToLpsMatrix, ijkToLpsMatrix);
 
-  for (int i = 0; i < Dimension; i++)
+  for (unsigned int i = 0; i < dimension; i++)
   {
     origin[i] = ijkToRasMatrix->GetElement(3, i);
-    for (int j = 0; j < Dimension; j++)
+    for (unsigned int j = 0; j < dimension; j++)
     {
-      if (Dimension == 2)
+      if (dimension == 2)
       {
         direction[j][i] = (i == j) ? 1. : 0;
       }
@@ -125,59 +123,44 @@ void ITKWriteVTKImage(vtkITKImageWriter* self,
   origin[0] *= -1;
   origin[1] *= -1;
 
-  // itk import for input itk images
-  typedef typename itk::VTKImageImport<ImageType> ImageImportType;
-  typename ImageImportType::Pointer itkImporter = ImageImportType::New();
-
-  // vtk export for vtk image
-  vtkNew<vtkImageExport> vtkExporter;
-
-  // writer
-  typedef typename itk::ImageFileWriter<ImageType> ImageWriterType;
-  typename ImageWriterType::Pointer itkImageWriter = ImageWriterType::New();
-
-  if (self->GetUseCompression())
+  // The file stores the position of the first voxel of the image extent
+  int* extent = inputImage->GetExtent();
+  double firstVoxelPosition[3] = { origin[0], origin[1], origin[2] };
+  for (unsigned int i = 0; i < dimension; i++)
   {
-    itkImageWriter->UseCompressionOn();
-  }
-  else
-  {
-    itkImageWriter->UseCompressionOff();
+    for (unsigned int j = 0; j < dimension; j++)
+    {
+      firstVoxelPosition[i] += direction[i][j] * mag[j] * extent[2 * j];
+    }
   }
 
   // Temporarily switch image voxel values from RAS to LPS
   bool convertVectorVoxelsToLPS = (voxelVectorType == vtkITKImageWriter::VoxelVectorTypeSpatial //
                                    || voxelVectorType == vtkITKImageWriter::VoxelVectorTypeSpatialCovariant);
-  if (convertVectorVoxelsToLPS)
-  {
-    vtkITKImageWriter::ConvertSpatialVectorVoxelsBetweenRasLps(inputImage);
-  }
-
-  // set pipeline for the image
-  vtkExporter->SetInputData(inputImage);
-
-  ConnectPipelines(vtkExporter.GetPointer(), itkImporter);
-
-  // write image
-  if (self->GetImageIOClassName())
-  {
-    itk::LightObject::Pointer objectType = itk::ObjectFactoryBase::CreateInstance(self->GetImageIOClassName());
-    itk::ImageIOBase* imageIOType = dynamic_cast<itk::ImageIOBase*>(objectType.GetPointer());
-    if (imageIOType)
-    {
-      itkImageWriter->SetImageIO(imageIOType);
-    }
-  }
-  itkImageWriter->SetInput(itkImporter->GetOutput());
+  bool convertedVectorVoxelsToLPS = false;
 
   try
   {
-    itkImporter->GetOutput()->SetDirection(direction);
-    itkImporter->GetOutput()->Update();
-    itkImporter->GetOutput()->SetOrigin(origin);
-    itkImporter->GetOutput()->SetSpacing(mag);
+    itk::ImageIOBase::Pointer imageIO = vtkITKImageIOUtilities::CreateImageIOForWriting(fileName, self->GetImageIOClassName());
+    imageIO->SetNumberOfDimensions(dimension);
+    for (unsigned int i = 0; i < dimension; i++)
+    {
+      imageIO->SetDimensions(i, extent[2 * i + 1] - extent[2 * i] + 1);
+      imageIO->SetSpacing(i, mag[i]);
+      imageIO->SetOrigin(i, firstVoxelPosition[i]);
+      std::vector<double> axisDirection(dimension);
+      for (unsigned int j = 0; j < dimension; j++)
+      {
+        axisDirection[j] = direction[j][i];
+      }
+      imageIO->SetDirection(i, axisDirection);
+    }
+    imageIO->SetPixelType(pixelType);
+    imageIO->SetComponentType(vtkITKImageIOUtilities::GetITKComponentType(inputImage->GetScalarType()));
+    imageIO->SetNumberOfComponents(inputImage->GetNumberOfScalarComponents());
+    imageIO->SetUseCompression(self->GetUseCompression() != 0);
 
-    itk::MetaDataDictionary& dictionary = itkImporter->GetOutput()->GetMetaDataDictionary();
+    itk::MetaDataDictionary dictionary;
     if (measurementFrameMatrix != nullptr)
     {
       vtkITKImageWriter::WriteMeasurementFrameMatrixToMetaDataDictionary(dictionary, measurementFrameMatrix);
@@ -192,49 +175,36 @@ void ITKWriteVTKImage(vtkITKImageWriter* self,
       // Quantity of the voxel values is stored in the "labels" field of the pixel (component) axis of NRRD files
       itk::EncapsulateMetaData<std::string>(dictionary, "NRRD_labels[pixel]", std::string(self->GetVoxelValueLabel()));
     }
-    itkImporter->GetOutput()->SetMetaDataDictionary(dictionary);
+    imageIO->SetMetaDataDictionary(dictionary);
 
-    itkImageWriter->SetFileName(fileName);
-    itkImageWriter->Update();
+    vtkITKImageIOUtilities::SetFullIORegion(imageIO);
+    imageIO->SetFileName(fileName);
 
-    // Convert vector voxel values back to RAS if they were converted to LPS
     if (convertVectorVoxelsToLPS)
     {
       vtkITKImageWriter::ConvertSpatialVectorVoxelsBetweenRasLps(inputImage);
+      convertedVectorVoxelsToLPS = true;
     }
+    imageIO->Write(inputImage->GetScalarPointer());
   }
   catch (itk::ExceptionObject& exception)
   {
     // Convert vector voxel values back to RAS if they were converted to LPS
-    if (convertVectorVoxelsToLPS)
+    if (convertedVectorVoxelsToLPS)
     {
       vtkITKImageWriter::ConvertSpatialVectorVoxelsBetweenRasLps(inputImage);
     }
     exception.Print(std::cerr);
-    throw exception;
+    throw;
   }
-}
 
-//----------------------------------------------------------------------------
-template <class TPixelType>
-void ITKWriteVTKImage(vtkITKImageWriter* self,
-                      vtkImageData* inputImage, //
-                      char* fileName,
-                      vtkMatrix4x4* rasToIjkMatrix,
-                      vtkMatrix4x4* measurementFrameMatrix = nullptr,
-                      int voxelVectorType = vtkITKImageWriter::VoxelVectorTypeUndefined)
-{
-  std::string fileExtension = vtksys::SystemTools::LowerCase(vtksys::SystemTools::GetFilenameLastExtension(fileName));
-  bool saveAsJPEG = (fileExtension == ".jpg") || (fileExtension == ".jpeg");
-  if (saveAsJPEG)
+  // Convert vector voxel values back to RAS if they were converted to LPS
+  if (convertedVectorVoxelsToLPS)
   {
-    ITKWriteVTKImage<TPixelType, 2>(self, inputImage, fileName, rasToIjkMatrix);
-  }
-  else // 3D
-  {
-    ITKWriteVTKImage<TPixelType, 3>(self, inputImage, fileName, rasToIjkMatrix, measurementFrameMatrix, voxelVectorType);
+    vtkITKImageWriter::ConvertSpatialVectorVoxelsBetweenRasLps(inputImage);
   }
 }
+} // namespace
 
 //----------------------------------------------------------------------------
 vtkITKImageWriter::vtkITKImageWriter()
@@ -380,387 +350,74 @@ void vtkITKImageWriter::Write()
     }
   }
 
+  // Get ITK pixel type
+  vtkSmartPointer<vtkImageData> imageToWrite = inputImage;
+  itk::IOPixelEnum pixelType = itk::IOPixelEnum::SCALAR;
+  // Measurement frame and voxel vector type are only written for 3-component vectors and tensors
+  bool writeVectorInformation = false;
   if (inputNumberOfScalarComponents == 1)
   {
-    // Scalar image
-    switch (inputDataType)
-    {
-      case VTK_DOUBLE:
-      {
-        ITKWriteVTKImage<double>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_FLOAT:
-      {
-        ITKWriteVTKImage<float>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_LONG:
-      {
-        ITKWriteVTKImage<long>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_LONG:
-      {
-        ITKWriteVTKImage<unsigned long>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_INT:
-      {
-        ITKWriteVTKImage<int>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_INT:
-      {
-        ITKWriteVTKImage<unsigned int>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_SHORT:
-      {
-        ITKWriteVTKImage<short>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_SHORT:
-      {
-        ITKWriteVTKImage<unsigned short>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_CHAR:
-      {
-        ITKWriteVTKImage<char>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_CHAR:
-      {
-        ITKWriteVTKImage<unsigned char>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      default:
-        vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-        this->SetErrorCode(vtkErrorCode::FileFormatError);
-        return;
-    }
-  } // scalar
+    pixelType = itk::IOPixelEnum::SCALAR;
+  }
   else if (inputNumberOfScalarComponents == 2)
   {
-    // take into consideration the scalar type
-    switch (inputDataType)
-    {
-      case VTK_DOUBLE:
-      {
-        typedef itk::Vector<double, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_FLOAT:
-      {
-        typedef itk::Vector<float, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_LONG:
-      {
-        typedef itk::Vector<long, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_LONG:
-      {
-        typedef itk::Vector<unsigned long, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_INT:
-      {
-        typedef itk::Vector<int, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_INT:
-      {
-        typedef itk::Vector<unsigned int, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_SHORT:
-      {
-        typedef itk::Vector<short, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_SHORT:
-      {
-        typedef itk::Vector<unsigned short, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_CHAR:
-      {
-        typedef itk::Vector<char, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      case VTK_UNSIGNED_CHAR:
-      {
-        typedef itk::Vector<unsigned char, 2> PixelType;
-        ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-      }
-      break;
-      default:
-        vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-        this->SetErrorCode(vtkErrorCode::FileFormatError);
-        return;
-    }
-  } // 2 - component
+    pixelType = itk::IOPixelEnum::VECTOR;
+  }
   else if (inputNumberOfScalarComponents == 3)
   {
     if (voxelVectorType == vtkITKImageWriter::VoxelVectorTypeColorRGB)
     {
       // RGB color image
-      switch (inputDataType)
-      {
-        case VTK_DOUBLE:
-        {
-          typedef itk::RGBPixel<double> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_FLOAT:
-        {
-          typedef itk::RGBPixel<float> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_UNSIGNED_SHORT:
-        {
-          typedef itk::RGBPixel<unsigned short> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_CHAR:
-        {
-          typedef itk::RGBPixel<char> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_UNSIGNED_CHAR:
-        {
-          typedef itk::RGBPixel<unsigned char> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        default:
-          vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-          this->SetErrorCode(vtkErrorCode::FileFormatError);
-          return;
-      }
+      pixelType = itk::IOPixelEnum::RGB;
     }
     else if (voxelVectorType == vtkITKImageWriter::VoxelVectorTypeSpatialCovariant)
     {
       // Covariant spatial vector (gradient image, etc.)
-      switch (inputDataType)
-      {
-        case VTK_DOUBLE:
-        {
-          typedef itk::CovariantVector<double, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_FLOAT:
-        {
-          typedef itk::CovariantVector<float, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_UNSIGNED_SHORT:
-        {
-          typedef itk::CovariantVector<unsigned short, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_CHAR:
-        {
-          typedef itk::CovariantVector<char, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_UNSIGNED_CHAR:
-        {
-          typedef itk::CovariantVector<unsigned char, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        default:
-          vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-          this->SetErrorCode(vtkErrorCode::FileFormatError);
-          return;
-      }
+      pixelType = itk::IOPixelEnum::COVARIANTVECTOR;
+      writeVectorInformation = true;
     }
     else
     {
       // Displacement field or other 3-component contravariant vector image (such as velocity vector field)
-      switch (inputDataType)
-      {
-        case VTK_DOUBLE:
-        {
-          typedef itk::Vector<double, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_FLOAT:
-        {
-          typedef itk::Vector<float, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_UNSIGNED_SHORT:
-        {
-          typedef itk::Vector<unsigned short, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_CHAR:
-        {
-          typedef itk::Vector<char, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        case VTK_UNSIGNED_CHAR:
-        {
-          typedef itk::Vector<unsigned char, 3> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-        }
-        break;
-        default:
-          vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-          this->SetErrorCode(vtkErrorCode::FileFormatError);
-          return;
-      }
+      pixelType = itk::IOPixelEnum::VECTOR;
+      writeVectorInformation = true;
     }
-  } // vector
+  }
   else if (inputNumberOfScalarComponents == 4)
   {
-    if (voxelVectorType == vtkITKImageWriter::VoxelVectorTypeColorRGBA)
-    {
-      // RGBA image
-      switch (inputDataType)
-      {
-        case VTK_DOUBLE:
-        {
-          typedef itk::RGBAPixel<double> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_FLOAT:
-        {
-          typedef itk::RGBAPixel<float> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_UNSIGNED_SHORT:
-        {
-          typedef itk::RGBAPixel<unsigned short> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_CHAR:
-        {
-          typedef itk::RGBAPixel<char> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_UNSIGNED_CHAR:
-        {
-          typedef itk::RGBAPixel<unsigned char> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        default:
-          vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-          this->SetErrorCode(vtkErrorCode::FileFormatError);
-          return;
-      }
-    }
-    else
-    {
-      // Other 4-component vector image
-      switch (inputDataType)
-      {
-        case VTK_DOUBLE:
-        {
-          typedef itk::Vector<double, 4> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_FLOAT:
-        {
-          typedef itk::Vector<float, 4> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_UNSIGNED_SHORT:
-        {
-          typedef itk::Vector<unsigned short, 4> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_CHAR:
-        {
-          typedef itk::Vector<char, 4> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        case VTK_UNSIGNED_CHAR:
-        {
-          typedef itk::Vector<unsigned char, 4> PixelType;
-          ITKWriteVTKImage<PixelType>(this, inputImage, this->GetFileName(), this->RasToIJKMatrix);
-        }
-        break;
-        default:
-          vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-          this->SetErrorCode(vtkErrorCode::FileFormatError);
-          return;
-      }
-    }
-  } // 4-vector
+    pixelType = (voxelVectorType == vtkITKImageWriter::VoxelVectorTypeColorRGBA) ? itk::IOPixelEnum::RGBA : itk::IOPixelEnum::VECTOR;
+  }
   else if (inputNumberOfScalarComponents == 9 && vtkFloatArray::SafeDownCast(pointData->GetTensors()) && pointData->GetTensors()->GetNumberOfComponents() == 9)
   {
     // Diffusion tensor image (9-component images that store voxels in the scalars array are not tensor images)
-    switch (inputDataType)
+    if (inputDataType != VTK_FLOAT)
     {
-      case VTK_FLOAT:
-      {
-        typedef itk::DiffusionTensor3D<float> PixelType;
-        vtkNew<vtkImageData> outImage;
-        outImage->SetDimensions(inputImage->GetDimensions());
-        outImage->SetOrigin(0, 0, 0);
-        outImage->SetSpacing(1, 1, 1);
-        outImage->AllocateScalars(VTK_FLOAT, 6);
-        vtkFloatArray* out = vtkFloatArray::SafeDownCast(outImage->GetPointData()->GetScalars());
-        vtkFloatArray* in = vtkFloatArray::SafeDownCast(inputImage->GetPointData()->GetTensors());
-        float inValue[9];
-        float outValue[6];
-        for (int i = 0; i < out->GetNumberOfTuples(); i++)
-        {
-          in->GetTypedTuple(i, inValue);
-          // ITK expect tensors saved in upper-triangular format
-          outValue[0] = inValue[0];
-          outValue[1] = inValue[1];
-          outValue[2] = inValue[2];
-          outValue[3] = inValue[4];
-          outValue[4] = inValue[7];
-          outValue[5] = inValue[8];
-          out->SetTuple(i, outValue);
-        }
-
-        ITKWriteVTKImage<PixelType>(this, outImage.GetPointer(), this->GetFileName(), this->RasToIJKMatrix, measurementFrameMatrix, voxelVectorType);
-      }
-        inputImage->GetPointData()->SetScalars(nullptr);
-        break;
-      default:
-        vtkErrorMacro(<< "Execute: Unknown output ScalarType");
-        this->SetErrorCode(vtkErrorCode::FileFormatError);
-        return;
+      vtkErrorMacro(<< "Execute: Unknown output ScalarType");
+      this->SetErrorCode(vtkErrorCode::FileFormatError);
+      return;
+    }
+    pixelType = itk::IOPixelEnum::DIFFUSIONTENSOR3D;
+    writeVectorInformation = true;
+    imageToWrite = vtkSmartPointer<vtkImageData>::New();
+    imageToWrite->SetDimensions(inputImage->GetDimensions());
+    imageToWrite->SetOrigin(0, 0, 0);
+    imageToWrite->SetSpacing(1, 1, 1);
+    imageToWrite->AllocateScalars(VTK_FLOAT, 6);
+    vtkFloatArray* out = vtkFloatArray::SafeDownCast(imageToWrite->GetPointData()->GetScalars());
+    vtkFloatArray* in = vtkFloatArray::SafeDownCast(inputImage->GetPointData()->GetTensors());
+    float inValue[9];
+    float outValue[6];
+    for (int i = 0; i < out->GetNumberOfTuples(); i++)
+    {
+      in->GetTypedTuple(i, inValue);
+      // ITK expect tensors saved in upper-triangular format
+      outValue[0] = inValue[0];
+      outValue[1] = inValue[1];
+      outValue[2] = inValue[2];
+      outValue[3] = inValue[4];
+      outValue[4] = inValue[7];
+      outValue[5] = inValue[8];
+      out->SetTuple(i, outValue);
     }
   }
   else
@@ -768,6 +425,39 @@ void vtkITKImageWriter::Write()
     vtkErrorMacro(<< "Can only export images with 1, 2, 3, or 4 components or float diffusion tensor images, current image has " << inputNumberOfScalarComponents << " components");
     this->SetErrorCode(vtkErrorCode::FileFormatError);
     return;
+  }
+
+  if (vtkITKImageIOUtilities::GetITKComponentType(imageToWrite->GetScalarType()) == itk::IOComponentEnum::UNKNOWNCOMPONENTTYPE)
+  {
+    vtkErrorMacro(<< "Execute: Unknown output ScalarType");
+    this->SetErrorCode(vtkErrorCode::FileFormatError);
+    return;
+  }
+  if (!imageToWrite->GetScalarPointer())
+  {
+    vtkErrorMacro(<< "vtkITKImageWriter: Image has no scalars");
+    this->SetErrorCode(vtkErrorCode::FileFormatError);
+    return;
+  }
+
+  std::string fileExtension = vtksys::SystemTools::LowerCase(vtksys::SystemTools::GetFilenameLastExtension(this->GetFileName()));
+  bool saveAsJPEG = (fileExtension == ".jpg") || (fileExtension == ".jpeg");
+  if (saveAsJPEG)
+  {
+    ITKWriteVTKImage(this, imageToWrite, this->GetFileName(), this->RasToIJKMatrix, 2, pixelType);
+  }
+  else if (writeVectorInformation)
+  {
+    ITKWriteVTKImage(this, imageToWrite, this->GetFileName(), this->RasToIJKMatrix, 3, pixelType, measurementFrameMatrix, voxelVectorType);
+  }
+  else
+  {
+    ITKWriteVTKImage(this, imageToWrite, this->GetFileName(), this->RasToIJKMatrix, 3, pixelType);
+  }
+
+  if (pixelType == itk::IOPixelEnum::DIFFUSIONTENSOR3D)
+  {
+    inputImage->GetPointData()->SetScalars(nullptr);
   }
 }
 

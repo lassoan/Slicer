@@ -19,6 +19,7 @@
 // VTKITK includes
 #include "vtkITKImageSequenceReader.h"
 #include "vtkITKArchetypeImageSeriesReader.h"
+#include "vtkITKImageIOUtilities.h"
 
 // VTK includes
 #include <vtkErrorCode.h>
@@ -28,12 +29,12 @@
 #include <vtkMath.h>
 #include <vtkNew.h>
 #include <vtkObjectFactory.h>
+#include <vtkPointData.h>
+#include <vtkSmartPointer.h>
 #include <vtkStreamingDemandDrivenPipeline.h>
 
 // ITK includes
-#include "itkExtractImageFilter.h"
-#include "itkImageFileReader.h"
-#include "itkImageToVTKImageFilter.h"
+#include "itkMetaDataObject.h"
 #include "itkNiftiImageIO.h"
 #include "itkNrrdImageIO.h"
 #include "itkVectorIndexSelectionCastImageFilter.h"
@@ -274,7 +275,6 @@ bool vtkITKImageSequenceReader::ParseAndStoreSequenceItemMetadata(const std::str
 }
 
 //----------------------------------------------------------------------------
-template <class TPixelType, int Dimension>
 void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkSmartPointer<vtkImageData>>& images, int listDimIdx, itk::ImageIOBase* imageIO, int voxelVectorType)
 {
   if (listDimIdx < 0)
@@ -284,18 +284,49 @@ void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkS
     return;
   }
 
-  using PixelType = TPixelType;
-  constexpr unsigned int ImageDimension = Dimension;
-  using ImageType = itk::Image<PixelType, ImageDimension>;
+  // The image is read using the image IO directly (instead of itk::ImageFileReader)
+  // to avoid compiling the reader for each pixel type.
+  imageIO->SetFileName(self->GetFileName());
+  imageIO->ReadImageInformation();
 
-  using ReaderType = itk::ImageFileReader<ImageType>;
-  typename ReaderType::Pointer reader = ReaderType::New();
+  const unsigned int ImageDimension = imageIO->GetNumberOfDimensions();
+  const int scalarType = vtkITKImageIOUtilities::GetVTKScalarType(imageIO->GetComponentType());
+  const int numberOfComponents = imageIO->GetNumberOfComponents();
 
-  reader->SetImageIO(imageIO);
+  // Get image geometry (same way as itk::ImageFileReader)
+  std::vector<vtkIdType> size(ImageDimension);
+  std::vector<double> spacing(ImageDimension);
+  std::vector<double> origin(ImageDimension);
+  std::vector<std::vector<double>> direction(ImageDimension, std::vector<double>(ImageDimension)); // direction[row][column]
+  vtkIdType numberOfPixels = 1;
+  for (unsigned int i = 0; i < ImageDimension; i++)
+  {
+    size[i] = imageIO->GetDimensions(i);
+    numberOfPixels *= size[i];
+    spacing[i] = imageIO->GetSpacing(i);
+    origin[i] = imageIO->GetOrigin(i);
+    std::vector<double> axis = imageIO->GetDirection(i);
+    for (unsigned int j = 0; j < ImageDimension; j++)
+    {
+      direction[j][i] = (j < axis.size()) ? axis[j] : (i == j ? 1.0 : 0.0);
+    }
+    // Spacing is expected to be positive. If negative, flip image direction along this axis.
+    if (spacing[i] < 0)
+    {
+      spacing[i] = -spacing[i];
+      for (unsigned int j = 0; j < ImageDimension; j++)
+      {
+        direction[j][i] = -direction[j][i];
+      }
+    }
+  }
 
-  reader->SetFileName(self->GetFileName());
-  reader->Update();
-  typename ImageType::ConstPointer image = reader->GetOutput();
+  // Read the entire image
+  vtkSmartPointer<vtkDataArray> imageScalars = vtk::TakeSmartPointer(vtkDataArray::CreateDataArray(scalarType));
+  imageScalars->SetNumberOfComponents(numberOfComponents);
+  imageScalars->SetNumberOfTuples(numberOfPixels);
+  vtkITKImageIOUtilities::SetFullIORegion(imageIO);
+  imageIO->Read(imageScalars->GetVoidPointer(0));
 
   // Get IJK to LPS matrix of a frame from the image axes that are not the sequence axis.
   // If frames are 2D images (2D+t sequence) then they are stored as single-slice 3D volumes,
@@ -310,16 +341,16 @@ void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkS
     {
       continue;
     }
-    double spacing = image->GetSpacing()[imageAxis];
+    double axisSpacing = spacing[imageAxis];
     for (unsigned int j = 0; j < 3; j++)
     {
-      ijkToLpsMatrix->SetElement(j, frameAxis, j < spaceDim ? spacing * image->GetDirection()[j][imageAxis] : 0.0);
+      ijkToLpsMatrix->SetElement(j, frameAxis, j < spaceDim ? axisSpacing * direction[j][imageAxis] : 0.0);
     }
     frameAxis++;
   }
   for (unsigned int j = 0; j < 3; j++)
   {
-    ijkToLpsMatrix->SetElement(j, 3, j < spaceDim ? image->GetOrigin()[j] : 0.0);
+    ijkToLpsMatrix->SetElement(j, 3, j < spaceDim ? origin[j] : 0.0);
   }
   if (frameAxis == 2)
   {
@@ -351,45 +382,77 @@ void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkS
   vtkMatrix4x4::Invert(ijkToRasMatrix, rasToIjkMatrix);
   self->SetRasToIjkMatrix(rasToIjkMatrix);
 
-  // Extract requested frame from image
-  using FrameImageType = itk::Image<PixelType, ImageDimension - 1>;
-  using ExtractImageFilterType = itk::ExtractImageFilter<ImageType, FrameImageType>;
-  typename ExtractImageFilterType::Pointer extractImageFilter = ExtractImageFilterType::New();
+  // Get frame geometry (same way as itk::ExtractImageFilter with DirectionCollapseToSubmatrix)
+  int frameSize[3] = { 1, 1, 1 };
+  double frameSpacing[3] = { 1.0, 1.0, 1.0 };
+  double frameOrigin[3] = { 0.0, 0.0, 0.0 };
+  double frameDirection[3][3] = { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 } };
+  frameAxis = 0;
+  for (unsigned int imageAxis = 0; imageAxis < ImageDimension; imageAxis++)
+  {
+    if (static_cast<int>(imageAxis) == listDimIdx)
+    {
+      continue;
+    }
+    frameSize[frameAxis] = size[imageAxis];
+    frameSpacing[frameAxis] = spacing[imageAxis];
+    frameOrigin[frameAxis] = origin[imageAxis];
+    int frameAxis2 = 0;
+    for (unsigned int imageAxis2 = 0; imageAxis2 < ImageDimension; imageAxis2++)
+    {
+      if (static_cast<int>(imageAxis2) != listDimIdx)
+      {
+        frameDirection[frameAxis][frameAxis2] = direction[imageAxis][imageAxis2];
+        frameAxis2++;
+      }
+    }
+    frameAxis++;
+  }
 
-  extractImageFilter->SetInput(image);
-
-  typename ImageType::RegionType fullRegion = image->GetLargestPossibleRegion();
-  typename ImageType::SizeType extractionSize = fullRegion.GetSize();
-  self->SetNumberOfFrames(extractionSize[listDimIdx]);
-
-  extractionSize[listDimIdx] = 0; // Collapse sequence dimension when extracting frame
-
-  typename ImageType::RegionType extractionRegion;
-  typename ImageType::IndexType extractionIndex = extractionRegion.GetIndex();
-  extractionRegion.SetSize(extractionSize);
-  extractImageFilter->SetDirectionCollapseToSubmatrix();
-
-  using VTKExporterFilterType = itk::ImageToVTKImageFilter<FrameImageType>;
-  typename VTKExporterFilterType::Pointer vtkExportFilter = VTKExporterFilterType::New();
-
+  self->SetNumberOfFrames(size[listDimIdx]);
   images.clear();
+
+  if (vtkMath::Determinant3x3(frameDirection) == 0.0)
+  {
+    throw itk::ExceptionObject(__FILE__, __LINE__, "Invalid submatrix extracted for collapsed direction.", ITK_LOCATION);
+  }
+
+  // Voxels of a frame are stored in chunks: each chunk contains all voxels of the axes before the sequence axis,
+  // and chunks of a frame follow each other with a stride of (number of frames * chunk size).
+  vtkIdType chunkSize = numberOfComponents * imageScalars->GetDataTypeSize();
+  for (int i = 0; i < listDimIdx; i++)
+  {
+    chunkSize *= size[i];
+  }
+  vtkIdType numberOfChunks = 1;
+  for (unsigned int i = listDimIdx + 1; i < ImageDimension; i++)
+  {
+    numberOfChunks *= size[i];
+  }
+  const char* imageBuffer = static_cast<const char*>(imageScalars->GetVoidPointer(0));
+
   for (unsigned int frameIndex = 0; frameIndex < self->GetNumberOfFrames(); frameIndex++)
   {
-    extractionIndex[listDimIdx] = frameIndex;
-    extractionRegion.SetIndex(extractionIndex);
-    extractImageFilter->SetExtractionRegion(extractionRegion);
-    extractImageFilter->Update();
-
-    typename FrameImageType::Pointer frameImage = extractImageFilter->GetOutput();
-    typename FrameImageType::RegionType frameRegion = frameImage->GetLargestPossibleRegion();
-
-    // Convert extracted frame to VTK image
-    vtkExportFilter->SetInput(frameImage);
-    vtkExportFilter->Update();
-
     vtkSmartPointer<vtkImageData> cachedImage = vtkSmartPointer<vtkImageData>::New();
-    // Copy to output. Note: crashes if ShallowCopy is used
-    cachedImage->DeepCopy(vtkExportFilter->GetOutput());
+    cachedImage->SetExtent(0, frameSize[0] - 1, 0, frameSize[1] - 1, 0, frameSize[2] - 1);
+    cachedImage->SetSpacing(frameSpacing);
+    cachedImage->SetOrigin(frameOrigin);
+    cachedImage->SetDirectionMatrix(frameDirection[0][0],
+                                    frameDirection[0][1],
+                                    frameDirection[0][2], //
+                                    frameDirection[1][0],
+                                    frameDirection[1][1],
+                                    frameDirection[1][2], //
+                                    frameDirection[2][0],
+                                    frameDirection[2][1],
+                                    frameDirection[2][2]);
+    cachedImage->AllocateScalars(scalarType, numberOfComponents);
+    cachedImage->GetPointData()->GetScalars()->SetName("scalars");
+    char* frameBuffer = static_cast<char*>(cachedImage->GetScalarPointer());
+    for (vtkIdType chunkIndex = 0; chunkIndex < numberOfChunks; chunkIndex++)
+    {
+      memcpy(frameBuffer + chunkIndex * chunkSize, imageBuffer + (chunkIndex * size[listDimIdx] + frameIndex) * chunkSize, chunkSize);
+    }
 
     if (voxelVectorType == vtkITKImageWriter::VoxelVectorTypeSpatial || voxelVectorType == vtkITKImageWriter::VoxelVectorTypeSpatialCovariant)
     {
@@ -785,607 +848,75 @@ void vtkITKImageSequenceReader::ExecuteDataWithInformation(vtkDataObject* output
 
     bool isPixelAxisListKind = vtkITKArchetypeImageSeriesReader::IsListPixelComponentTypeInMetaDataDictionary(thisDic);
 
-    // Load image from file
-    switch (imageIO->GetNumberOfDimensions())
+    // Check if the image can be loaded
+    const unsigned int numberOfDimensions = imageIO->GetNumberOfDimensions();
+    if (numberOfDimensions != 3 && numberOfDimensions != 4)
     {
-      case 3:
-        // 2D+t sequence, frames are loaded as single-slice 3D volumes
-        switch (imageIO->GetPixelType())
+      // 3 dimensions: 2D+t sequence, frames are loaded as single-slice 3D volumes
+      // 4 dimensions: 3D+t sequence
+      vtkErrorMacro("Unexpected number of dimensions: " << numberOfDimensions);
+      this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
+      return;
+    }
+    switch (imageIO->GetPixelType())
+    {
+      case itk::CommonEnums::IOPixel::SCALAR: break;
+      case itk::CommonEnums::IOPixel::RGB:
+        this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeColorRGB);
+        if (imageIO->GetComponentType() != itk::ImageIOBase::IOComponentEnum::UCHAR)
         {
-          case itk::CommonEnums::IOPixel::SCALAR:
-            switch (imageIO->GetComponentType())
-            {
-              case itk::ImageIOBase::IOComponentEnum::DOUBLE: //
-                vtkITKExecuteDataFromFile<double, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::FLOAT: //
-                vtkITKExecuteDataFromFile<float, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::LONG: //
-                vtkITKExecuteDataFromFile<long, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::ULONG: //
-                vtkITKExecuteDataFromFile<unsigned long, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::INT: //
-                vtkITKExecuteDataFromFile<int, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UINT: //
-                vtkITKExecuteDataFromFile<unsigned int, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::SHORT: //
-                vtkITKExecuteDataFromFile<short, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::USHORT: //
-                vtkITKExecuteDataFromFile<unsigned short, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::CHAR: //
-                vtkITKExecuteDataFromFile<char, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UCHAR: //
-                vtkITKExecuteDataFromFile<unsigned char, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              default:
-                vtkErrorMacro("Unexpected component type for scalar voxel: " //
-                              << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                return;
-            }
-            break;
-          case itk::CommonEnums::IOPixel::RGB:
-            this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeColorRGB);
-            if (imageIO->GetComponentType() != itk::ImageIOBase::IOComponentEnum::UCHAR)
-            {
-              vtkErrorMacro("Unexpected component type for RGB voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-              this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-              return;
-            }
-            vtkITKExecuteDataFromFile<itk::RGBPixel<unsigned char>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-            break;
-          case itk::CommonEnums::IOPixel::RGBA:
-            this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeColorRGBA);
-            if (imageIO->GetComponentType() != itk::ImageIOBase::IOComponentEnum::UCHAR)
-            {
-              vtkErrorMacro("Unexpected component type for RGBA voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-              this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-              return;
-            }
-            vtkITKExecuteDataFromFile<itk::RGBAPixel<unsigned char>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-            break;
-          case itk::CommonEnums::IOPixel::VECTOR:
-            if (measurementFrameMatrixExplicitlySpecified && !isPixelAxisListKind)
-            {
-              this->VoxelVectorType = vtkITKImageWriter::VoxelVectorTypeSpatial;
-            }
-            else
-            {
-              // If measurement frame was not explicitly specified, then we cannot be sure the vector is spatial
-              this->VoxelVectorType = vtkITKImageWriter::VoxelVectorTypeUndefined;
-            }
-            switch (imageIO->GetComponentType())
-            {
-              case itk::ImageIOBase::IOComponentEnum::DOUBLE: //
-                vtkITKExecuteDataFromFile<itk::Vector<double>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::FLOAT: //
-                vtkITKExecuteDataFromFile<itk::Vector<float>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::LONG: //
-                vtkITKExecuteDataFromFile<itk::Vector<long>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::ULONG: //
-                vtkITKExecuteDataFromFile<itk::Vector<unsigned long>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::INT: //
-                vtkITKExecuteDataFromFile<itk::Vector<int>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UINT: //
-                vtkITKExecuteDataFromFile<itk::Vector<unsigned int>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::SHORT: //
-                vtkITKExecuteDataFromFile<itk::Vector<short>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::USHORT: //
-                vtkITKExecuteDataFromFile<itk::Vector<unsigned short>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::CHAR: //
-                vtkITKExecuteDataFromFile<itk::Vector<char>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UCHAR: //
-                vtkITKExecuteDataFromFile<itk::Vector<unsigned char>, 3>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              default:
-                vtkErrorMacro("Unexpected component type for 4 or less component vector voxel: " //
-                              << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                return;
-            }
-            break;
-          case itk::CommonEnums::IOPixel::COVARIANTVECTOR:
-          case itk::CommonEnums::IOPixel::UNKNOWNPIXELTYPE:
-          case itk::CommonEnums::IOPixel::OFFSET:
-          case itk::CommonEnums::IOPixel::POINT:
-          case itk::CommonEnums::IOPixel::SYMMETRICSECONDRANKTENSOR:
-          case itk::CommonEnums::IOPixel::DIFFUSIONTENSOR3D:
-          case itk::CommonEnums::IOPixel::COMPLEX:
-          case itk::CommonEnums::IOPixel::FIXEDARRAY:
-          case itk::CommonEnums::IOPixel::ARRAY:
-          case itk::CommonEnums::IOPixel::MATRIX:
-          case itk::CommonEnums::IOPixel::VARIABLELENGTHVECTOR:
-          case itk::CommonEnums::IOPixel::VARIABLESIZEMATRIX:
-          {
-            vtkErrorMacro("Unexpected pixel type: " << imageIO->GetPixelType());
-            this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-            return;
-          }
+          vtkErrorMacro("Unexpected component type for RGB voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
+          this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
+          return;
+        }
+        break;
+      case itk::CommonEnums::IOPixel::RGBA:
+        this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeColorRGBA);
+        if (imageIO->GetComponentType() != itk::ImageIOBase::IOComponentEnum::UCHAR)
+        {
+          vtkErrorMacro("Unexpected component type for RGBA voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
+          this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
+          return;
+        }
+        break;
+      case itk::CommonEnums::IOPixel::VECTOR:
+        if (measurementFrameMatrixExplicitlySpecified && (numberOfDimensions == 4 || !isPixelAxisListKind))
+        {
+          this->VoxelVectorType = vtkITKImageWriter::VoxelVectorTypeSpatial;
+        }
+        else
+        {
+          // If measurement frame was not explicitly specified, then we cannot be sure the vector is spatial
+          this->VoxelVectorType = vtkITKImageWriter::VoxelVectorTypeUndefined;
+        }
+        if (numberOfDimensions == 4 && (imageIO->GetNumberOfComponents() < 2 || imageIO->GetNumberOfComponents() > 4))
+        {
+          vtkErrorMacro("Unexpected number of components for vector voxel: " << imageIO->GetNumberOfComponents());
+          this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
+          return;
+        }
+        break;
+      case itk::CommonEnums::IOPixel::COVARIANTVECTOR:
+        if (numberOfDimensions == 4)
+        {
+          this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeSpatialCovariant);
           break;
-          default:
-            vtkErrorMacro("Unexpected pixel type code requested: " << imageIO->GetPixelType());
-            this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-            return;
         }
-        break;
-      case 4:
-        switch (imageIO->GetPixelType())
-        {
-          case itk::CommonEnums::IOPixel::SCALAR:
-            switch (imageIO->GetComponentType())
-            {
-              case itk::ImageIOBase::IOComponentEnum::DOUBLE: //
-                vtkITKExecuteDataFromFile<double, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::FLOAT: //
-                vtkITKExecuteDataFromFile<float, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::LONG: //
-                vtkITKExecuteDataFromFile<long, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::ULONG: //
-                vtkITKExecuteDataFromFile<unsigned long, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::INT: //
-                vtkITKExecuteDataFromFile<int, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UINT: //
-                vtkITKExecuteDataFromFile<unsigned int, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::SHORT: //
-                vtkITKExecuteDataFromFile<short, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::USHORT: //
-                vtkITKExecuteDataFromFile<unsigned short, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::CHAR: //
-                vtkITKExecuteDataFromFile<char, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UCHAR: //
-                vtkITKExecuteDataFromFile<unsigned char, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-                break;
-              default:
-                vtkErrorMacro("Unexpected component type for scalar voxel: " //
-                              << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                return;
-            }
-            break;
-          case itk::CommonEnums::IOPixel::RGB:
-            this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeColorRGB);
-            if (imageIO->GetComponentType() != itk::ImageIOBase::IOComponentEnum::UCHAR)
-            {
-              vtkErrorMacro("Unexpected component type for RGB voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-              this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-              return;
-            }
-            vtkITKExecuteDataFromFile<itk::RGBPixel<unsigned char>, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-            break;
-          case itk::CommonEnums::IOPixel::RGBA:
-            this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeColorRGBA);
-            if (imageIO->GetComponentType() != itk::ImageIOBase::IOComponentEnum::UCHAR)
-            {
-              vtkErrorMacro("Unexpected component type for RGBA voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-              this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-              return;
-            }
-            vtkITKExecuteDataFromFile<itk::RGBAPixel<unsigned char>, 4>(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
-            break;
-          case itk::CommonEnums::IOPixel::VECTOR:
-            if (measurementFrameMatrixExplicitlySpecified)
-            {
-              this->VoxelVectorType = vtkITKImageWriter::VoxelVectorTypeSpatial;
-            }
-            else
-            {
-              // If measurement frame was not explicitly specified, then we cannot be sure the vector is spatial
-              this->VoxelVectorType = vtkITKImageWriter::VoxelVectorTypeUndefined;
-            }
-            switch (imageIO->GetNumberOfComponents())
-            {
-              case 2:
-                this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeUndefined);
-                switch (imageIO->GetComponentType())
-                {
-                  case itk::ImageIOBase::IOComponentEnum::DOUBLE:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<double, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::FLOAT:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<float, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::LONG:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<long, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::ULONG:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned long, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::INT:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<int, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::UINT:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned int, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::SHORT:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<short, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::USHORT:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned short, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::CHAR:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<char, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::UCHAR:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned char, 2>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  default:
-                    vtkErrorMacro("Unexpected component type for vector voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                    this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                    return;
-                }
-                break;
-              case 3:
-                switch (imageIO->GetComponentType())
-                {
-                  case itk::ImageIOBase::IOComponentEnum::DOUBLE:      //
-                    vtkITKExecuteDataFromFile<itk::Vector<double>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::FLOAT:      //
-                    vtkITKExecuteDataFromFile<itk::Vector<float>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::LONG:      //
-                    vtkITKExecuteDataFromFile<itk::Vector<long>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::ULONG:              //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned long>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::INT:      //
-                    vtkITKExecuteDataFromFile<itk::Vector<int>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::UINT:              //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned int>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::SHORT:      //
-                    vtkITKExecuteDataFromFile<itk::Vector<short>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::USHORT:              //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned short>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::CHAR:      //
-                    vtkITKExecuteDataFromFile<itk::Vector<char>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::UCHAR:              //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned char>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  default:
-                    vtkErrorMacro("Unexpected component type for vector voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                    this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                    return;
-                }
-                break;
-              case 4:
-                this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeUndefined);
-                switch (imageIO->GetComponentType())
-                {
-                  case itk::ImageIOBase::IOComponentEnum::DOUBLE:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<double, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::FLOAT:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<float, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::LONG:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<long, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::ULONG:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned long, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::INT:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<int, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::UINT:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned int, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::SHORT:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<short, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::USHORT:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned short, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::CHAR:         //
-                    vtkITKExecuteDataFromFile<itk::Vector<char, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  case itk::ImageIOBase::IOComponentEnum::UCHAR:                 //
-                    vtkITKExecuteDataFromFile<itk::Vector<unsigned char, 4>, 4>( //
-                      this,
-                      this->CachedImages,
-                      listDim,
-                      imageIO,
-                      this->VoxelVectorType);
-                    break;
-                  default:
-                    vtkErrorMacro("Unexpected component type for vector voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                    this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                    return;
-                }
-                break;
-              default:
-                vtkErrorMacro("Unexpected number of components for vector voxel: " << imageIO->GetNumberOfComponents());
-                this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                return;
-            }
-            break;
-          case itk::CommonEnums::IOPixel::COVARIANTVECTOR:
-            this->SetVoxelVectorType(vtkITKImageWriter::VoxelVectorTypeSpatialCovariant);
-            switch (imageIO->GetComponentType())
-            {
-              case itk::ImageIOBase::IOComponentEnum::DOUBLE:               //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<double>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::FLOAT:               //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<float>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::LONG:               //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<long>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::ULONG:                       //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<unsigned long>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::INT:               //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<int>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UINT:                       //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<unsigned int>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::SHORT:               //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<short>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::USHORT:                       //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<unsigned short>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::CHAR:               //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<char>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              case itk::ImageIOBase::IOComponentEnum::UCHAR:                       //
-                vtkITKExecuteDataFromFile<itk::CovariantVector<unsigned char>, 4>( //
-                  this,
-                  this->CachedImages,
-                  listDim,
-                  imageIO,
-                  this->VoxelVectorType);
-                break;
-              default:
-                vtkErrorMacro("Unexpected component type for covariant vector voxel: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
-                this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-                return;
-            }
-            break;
-          case itk::CommonEnums::IOPixel::UNKNOWNPIXELTYPE:
-          case itk::CommonEnums::IOPixel::OFFSET:
-          case itk::CommonEnums::IOPixel::POINT:
-          case itk::CommonEnums::IOPixel::SYMMETRICSECONDRANKTENSOR:
-          case itk::CommonEnums::IOPixel::DIFFUSIONTENSOR3D:
-          case itk::CommonEnums::IOPixel::COMPLEX:
-          case itk::CommonEnums::IOPixel::FIXEDARRAY:
-          case itk::CommonEnums::IOPixel::ARRAY:
-          case itk::CommonEnums::IOPixel::MATRIX:
-          case itk::CommonEnums::IOPixel::VARIABLELENGTHVECTOR:
-          case itk::CommonEnums::IOPixel::VARIABLESIZEMATRIX:
-            vtkErrorMacro("Unexpected pixel type: " << imageIO->GetPixelType());
-            this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-            return;
-          default:
-            vtkErrorMacro("Unexpected pixel type code requested: " << imageIO->GetPixelType());
-            this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
-            return;
-        }
-        break;
-    } // Load image from file the sequence frames either in the last dimension or as components, depending on the pixel type
+        [[fallthrough]];
+      default:
+        vtkErrorMacro("Unexpected pixel type: " << imageIO->GetPixelType());
+        this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
+        return;
+    }
+    if (vtkITKImageIOUtilities::GetVTKScalarType(imageIO->GetComponentType()) == VTK_VOID)
+    {
+      vtkErrorMacro("Unexpected component type: " << imageIO->GetComponentTypeAsString(imageIO->GetComponentType()));
+      this->SetErrorCode(vtkErrorCode::UnrecognizedFileTypeError);
+      return;
+    }
+
+    // Load image from file
+    vtkITKExecuteDataFromFile(this, this->CachedImages, listDim, imageIO, this->VoxelVectorType);
   }
   catch (itk::InvalidArgumentError& e)
   {
