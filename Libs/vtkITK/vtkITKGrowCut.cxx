@@ -25,15 +25,16 @@
 
 /// VTK includes
 #include "vtkAlgorithm.h"
-#include "vtkArrayDispatch.h"
 #include "vtkDataArray.h"
-#include "vtkDataArrayMeta.h"
 #include "vtkImageData.h"
+#include "vtkImageThreshold.h"
 #include "vtkInformation.h"
 #include "vtkInformationVector.h"
 #include "vtkMath.h"
+#include "vtkNew.h"
 #include "vtkObjectFactory.h"
 #include "vtkPointData.h"
+#include "vtkSmartPointer.h"
 #include "vtkStreamingDemandDrivenPipeline.h"
 
 /// ITK includes
@@ -57,46 +58,38 @@ public:
 
   vtkITKGrowCut* External{ nullptr };
 
-  template <typename IntensityType, typename SeedLabelType, typename MaskType>
+  /// Mask voxels are only checked for being non-zero, so masks of any other type
+  /// are converted to this type to avoid compiling the filter for each mask type.
+  using MaskType = unsigned char;
+
+  template <typename IntensityType, typename SeedLabelType>
   void RunGrowCut(vtkImageData* intensityVolume, vtkImageData* seedLabelVolume, vtkImageData* maskLabelVolume, vtkImageData* resultLabelVolume);
 
   //----------------------------------------------------------------------------
-  struct FastGrowCutWorker
+  template <typename IntensityType>
+  void RunGrowCutForSeedLabelType(vtkImageData* intensityVolume, vtkImageData* seedLabelVolume, vtkImageData* maskLabelVolume, vtkImageData* resultLabelVolume)
   {
-    template <typename IntensityVolumeArrayType, typename SeedLabelVolumeArrayType>
-    void operator()(IntensityVolumeArrayType* vtkNotUsed(intensityVolumeArray),
-                    SeedLabelVolumeArrayType* vtkNotUsed(seedLabelVolumeArray),
-                    vtkImageData* intensityVolume,
-                    vtkImageData* seedLabelVolume,
-                    vtkImageData* resultLabelVolume,
-                    vtkITKGrowCut* self)
+    // Seed and result images contain label values, therefore only integer types are supported.
+    // Larger than 32-bit types are not supported to reduce the number of compiled filter types.
+    // Signed char is not supported by itk::VTKImageToImageFilter.
+    switch (seedLabelVolume->GetScalarType())
     {
-      using IntensityType = vtk::GetAPIType<IntensityVolumeArrayType>;
-      using SeedLabelType = vtk::GetAPIType<SeedLabelVolumeArrayType>;
-      using MaskType = char; // Mask image not specified. Use placeholder type char.
-      self->Internal->RunGrowCut<IntensityType, SeedLabelType, MaskType>(intensityVolume, seedLabelVolume, nullptr, resultLabelVolume);
+      vtkTemplateMacroCase(VTK_CHAR, char, (this->RunGrowCut<IntensityType, VTK_TT>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume)));
+      vtkTemplateMacroCase(VTK_UNSIGNED_CHAR, unsigned char, (this->RunGrowCut<IntensityType, VTK_TT>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume)));
+      vtkTemplateMacroCase(VTK_SHORT, short, (this->RunGrowCut<IntensityType, VTK_TT>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume)));
+      vtkTemplateMacroCase(VTK_UNSIGNED_SHORT, unsigned short, (this->RunGrowCut<IntensityType, VTK_TT>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume)));
+      vtkTemplateMacroCase(VTK_INT, int, (this->RunGrowCut<IntensityType, VTK_TT>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume)));
+      vtkTemplateMacroCase(VTK_UNSIGNED_INT, unsigned int, (this->RunGrowCut<IntensityType, VTK_TT>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume)));
+      default:
+        vtkErrorWithObjectMacro(this->External,
+                                "Unsupported seed image scalar type: " << seedLabelVolume->GetScalarTypeAsString()
+                                                                       << ". Supported types: char, unsigned char, short, unsigned short, int, unsigned int.");
     }
-
-    template <typename IntensityVolumeArrayType, typename SeedLabelVolumeArrayType, typename MaskLabelVolumeArrayType>
-    void operator()(IntensityVolumeArrayType* vtkNotUsed(intensityVolumeArray),
-                    SeedLabelVolumeArrayType* vtkNotUsed(seedLabelVolumeArray),
-                    MaskLabelVolumeArrayType* vtkNotUsed(maskLabelVolumeArray),
-                    vtkImageData* intensityVolume,
-                    vtkImageData* seedLabelVolume,
-                    vtkImageData* maskLabelVolume,
-                    vtkImageData* resultLabelVolume,
-                    vtkITKGrowCut* self)
-    {
-      using IntensityType = vtk::GetAPIType<IntensityVolumeArrayType>;
-      using SeedLabelType = vtk::GetAPIType<SeedLabelVolumeArrayType>;
-      using MaskType = vtk::GetAPIType<MaskLabelVolumeArrayType>;
-      self->Internal->RunGrowCut<IntensityType, SeedLabelType, MaskType>(intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume);
-    }
-  };
+  }
 };
 
 //----------------------------------------------------------------------------
-template <typename IntensityType, typename SeedLabelType, typename MaskType>
+template <typename IntensityType, typename SeedLabelType>
 void vtkITKGrowCut::vtkInternal::RunGrowCut(vtkImageData* intensityVolume, vtkImageData* seedLabelVolume, vtkImageData* maskLabelVolume, vtkImageData* resultLabelVolume)
 {
   typedef itk::Image<IntensityType, 3> IntensityImageType;
@@ -109,6 +102,12 @@ void vtkITKGrowCut::vtkInternal::RunGrowCut(vtkImageData* intensityVolume, vtkIm
   {
     // Attempt to use the existing filter.
     fgcFilter = dynamic_cast<FGCType*>(this->FGCFilterProcess.GetPointer());
+  }
+  if (fgcFilter && (fgcFilter->GetMaskImage() != nullptr) != (maskLabelVolume != nullptr))
+  {
+    // The filter uses the mask only when it initializes the segmentation,
+    // therefore a new filter is needed when a mask is added or removed.
+    fgcFilter = nullptr;
   }
   if (!fgcFilter)
   {
@@ -214,23 +213,34 @@ void vtkITKGrowCut::ExecuteDataWithInformation(vtkDataObject* resultLabelVolumeD
     return;
   }
 
-  vtkInternal::FastGrowCutWorker worker;
-  if (maskLabelVolume)
+  vtkSmartPointer<vtkImageData> mask = maskLabelVolume;
+  if (mask)
   {
-    vtkDataArray* maskScalars = maskLabelVolume ? maskLabelVolume->GetPointData()->GetScalars() : nullptr;
-    if (!maskScalars)
+    if (!mask->GetPointData()->GetScalars())
     {
       vtkErrorMacro("Invalid mask image data");
       return;
     }
-
-    vtkArrayDispatch::Dispatch3ByArray<vtkArrayDispatch::AOSArrays, vtkArrayDispatch::AOSArrays, vtkArrayDispatch::AOSArrays>::Execute(
-      intensityScalars, seedScalars, maskScalars, worker, intensityVolume, seedLabelVolume, maskLabelVolume, resultLabelVolume, this);
+    if (mask->GetScalarType() != VTK_UNSIGNED_CHAR)
+    {
+      // Voxels are masked where the mask is non-zero
+      vtkNew<vtkImageThreshold> threshold;
+      threshold->SetInputData(mask);
+      threshold->ThresholdBetween(0, 0);
+      threshold->ReplaceInOn();
+      threshold->SetInValue(0);
+      threshold->ReplaceOutOn();
+      threshold->SetOutValue(1);
+      threshold->SetOutputScalarType(VTK_UNSIGNED_CHAR);
+      threshold->Update();
+      mask = threshold->GetOutput();
+    }
   }
-  else
+
+  switch (intensityVolume->GetScalarType())
   {
-    vtkArrayDispatch::Dispatch2ByArray<vtkArrayDispatch::AOSArrays, vtkArrayDispatch::AOSArrays>::Execute(
-      intensityScalars, seedScalars, worker, intensityVolume, seedLabelVolume, resultLabelVolume, this);
+    vtkTemplateMacro(this->Internal->RunGrowCutForSeedLabelType<VTK_TT>(intensityVolume, seedLabelVolume, mask, resultLabelVolume));
+    default: vtkErrorMacro("Unsupported intensity image scalar type: " << intensityVolume->GetScalarTypeAsString());
   }
 }
 

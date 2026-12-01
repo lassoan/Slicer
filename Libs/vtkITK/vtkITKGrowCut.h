@@ -45,12 +45,15 @@ public:
   void SetIntensityVolume(vtkImageData* intensityVolume) { this->SetInputData(0, intensityVolume); }
 
   /// Set input seed label volume (input 1)
+  /// Supported scalar types: char, unsigned char, short, unsigned short, int, unsigned int.
+  /// The output volume has the same scalar type.
   void SetSeedLabelVolume(vtkImageData* labelImage) { this->SetInputData(1, labelImage); }
 
   /// Set mask volume (input 2). Optional.
   /// If this volume is specified then only those regions outside the mask (where mask has zero value)
   /// will be included in the segmentation result. Regions outside the mask will not be used
   /// for region growing either (growing will not start from or cross through masked region).
+  /// Mask with unsigned char scalar type is the fastest, other scalar types are converted to it.
   void SetMaskVolume(vtkImageData* labelImage) { this->SetInputData(2, labelImage); }
 
   /// Reset to initial state. This forces full recomputation of the result label volume.
