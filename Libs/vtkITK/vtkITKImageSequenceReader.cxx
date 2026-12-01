@@ -34,6 +34,7 @@
 #include <vtkStreamingDemandDrivenPipeline.h>
 
 // ITK includes
+#include "itkExtractImageFilter.h"
 #include "itkMetaDataObject.h"
 #include "itkNiftiImageIO.h"
 #include "itkNrrdImageIO.h"
@@ -294,31 +295,16 @@ void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkS
   const int numberOfComponents = imageIO->GetNumberOfComponents();
 
   // Get image geometry (same way as itk::ImageFileReader)
-  std::vector<vtkIdType> size(ImageDimension);
-  std::vector<double> spacing(ImageDimension);
-  std::vector<double> origin(ImageDimension);
-  std::vector<std::vector<double>> direction(ImageDimension, std::vector<double>(ImageDimension)); // direction[row][column]
+  std::vector<itk::SizeValueType> size;
+  std::vector<double> spacing;
+  std::vector<double> origin;
+  vnl_matrix<double> direction;
+  imageIO->ComputeImageGeometry(ImageDimension, size, spacing, origin, direction);
+  itk::ImageIOBase::FlipAxesWithNegativeSpacing(spacing, direction);
   vtkIdType numberOfPixels = 1;
   for (unsigned int i = 0; i < ImageDimension; i++)
   {
-    size[i] = imageIO->GetDimensions(i);
     numberOfPixels *= size[i];
-    spacing[i] = imageIO->GetSpacing(i);
-    origin[i] = imageIO->GetOrigin(i);
-    std::vector<double> axis = imageIO->GetDirection(i);
-    for (unsigned int j = 0; j < ImageDimension; j++)
-    {
-      direction[j][i] = (j < axis.size()) ? axis[j] : (i == j ? 1.0 : 0.0);
-    }
-    // Spacing is expected to be positive. If negative, flip image direction along this axis.
-    if (spacing[i] < 0)
-    {
-      spacing[i] = -spacing[i];
-      for (unsigned int j = 0; j < ImageDimension; j++)
-      {
-        direction[j][i] = -direction[j][i];
-      }
-    }
   }
 
   // Read the entire image
@@ -382,7 +368,24 @@ void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkS
   vtkMatrix4x4::Invert(ijkToRasMatrix, rasToIjkMatrix);
   self->SetRasToIjkMatrix(rasToIjkMatrix);
 
+  self->SetNumberOfFrames(size[listDimIdx]);
+  images.clear();
+
   // Get frame geometry (same way as itk::ExtractImageFilter with DirectionCollapseToSubmatrix)
+  std::vector<bool> keptAxes(ImageDimension, true);
+  keptAxes[listDimIdx] = false;
+  std::vector<double> extractedSpacing;
+  std::vector<double> extractedOrigin;
+  vnl_matrix<double> extractedDirection;
+  itk::ComputeExtractedImageGeometry(spacing,
+                                     origin,
+                                     direction,
+                                     keptAxes,
+                                     ImageDimension - 1,
+                                     itk::ExtractImageFilterEnums::DirectionCollapseStrategy::DIRECTIONCOLLAPSETOSUBMATRIX,
+                                     extractedSpacing,
+                                     extractedOrigin,
+                                     extractedDirection);
   int frameSize[3] = { 1, 1, 1 };
   double frameSpacing[3] = { 1.0, 1.0, 1.0 };
   double frameOrigin[3] = { 0.0, 0.0, 0.0 };
@@ -390,31 +393,19 @@ void vtkITKExecuteDataFromFile(vtkITKImageSequenceReader* self, std::vector<vtkS
   frameAxis = 0;
   for (unsigned int imageAxis = 0; imageAxis < ImageDimension; imageAxis++)
   {
-    if (static_cast<int>(imageAxis) == listDimIdx)
+    if (keptAxes[imageAxis])
     {
-      continue;
+      frameSize[frameAxis++] = size[imageAxis];
     }
-    frameSize[frameAxis] = size[imageAxis];
-    frameSpacing[frameAxis] = spacing[imageAxis];
-    frameOrigin[frameAxis] = origin[imageAxis];
-    int frameAxis2 = 0;
-    for (unsigned int imageAxis2 = 0; imageAxis2 < ImageDimension; imageAxis2++)
-    {
-      if (static_cast<int>(imageAxis2) != listDimIdx)
-      {
-        frameDirection[frameAxis][frameAxis2] = direction[imageAxis][imageAxis2];
-        frameAxis2++;
-      }
-    }
-    frameAxis++;
   }
-
-  self->SetNumberOfFrames(size[listDimIdx]);
-  images.clear();
-
-  if (vtkMath::Determinant3x3(frameDirection) == 0.0)
+  for (unsigned int i = 0; i < ImageDimension - 1; i++)
   {
-    throw itk::ExceptionObject(__FILE__, __LINE__, "Invalid submatrix extracted for collapsed direction.", ITK_LOCATION);
+    frameSpacing[i] = extractedSpacing[i];
+    frameOrigin[i] = extractedOrigin[i];
+    for (unsigned int j = 0; j < ImageDimension - 1; j++)
+    {
+      frameDirection[i][j] = extractedDirection[i][j];
+    }
   }
 
   // Voxels of a frame are stored in chunks: each chunk contains all voxels of the axes before the sequence axis,
