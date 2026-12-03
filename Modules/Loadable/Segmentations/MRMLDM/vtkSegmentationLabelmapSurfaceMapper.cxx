@@ -2141,6 +2141,10 @@ public:
   vtkSmartPointer<vtkTextureObject> OpaqueDepthTexture;
   vtkSmartPointer<vtkTextureObject> OpaqueDepthCopyColorTexture;
   vtkSmartPointer<vtkOpenGLFramebufferObject> OpaqueDepthFramebuffer;
+  // Format of the depth texture (vtkTextureObject depth format, and whether it has stencil): that of the depth buffer
+  // that it was last copied from
+  int OpaqueDepthFormat{ -1 };
+  bool OpaqueDepthStencil{ false };
   bool Failed{ false };
 
   vtkNew<vtkOpenGLFramebufferObject> Framebuffer;
@@ -3137,25 +3141,63 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::CaptureOpaqueDepth(vtkOp
   {
     return false;
   }
+  // The depth is copied with a blit, which requires a depth buffer of the same format as the one that it is copied
+  // from: OpenGL ES (WebGL) refuses any other, and the copy would then keep what it had before - nothing, or the depth
+  // of an earlier frame - so translucent surfaces would be cut by geometry that is not there. The format is that of
+  // the framebuffer that is bound for reading (a render pass has its own: that of vtkSSAOPass is a depth buffer
+  // without stencil, 32-bit float by default); if it cannot be asked then that of the window's framebuffer is assumed.
+  bool depthStencil = renWin->GetStencilCapable();
+#ifdef GL_ES_VERSION_3_0
+  int depthFormat = vtkTextureObject::Fixed24;
+#else
+  int depthFormat = vtkTextureObject::Fixed32;
+#endif
+  GLint readFramebuffer = 0;
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
+  if (readFramebuffer != 0)
+  {
+    GLint objectType = GL_NONE;
+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objectType);
+    if (objectType != GL_NONE)
+    {
+      GLint componentType = 0;
+      GLint depthBits = 0;
+      GLint stencilBits = 0;
+      glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &componentType);
+      glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depthBits);
+      glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencilBits);
+      depthStencil = stencilBits > 0;
+      depthFormat = componentType == GL_FLOAT ? vtkTextureObject::Float32
+                    : (depthBits >= 32 ? vtkTextureObject::Fixed32 : (depthBits >= 24 ? vtkTextureObject::Fixed24 : vtkTextureObject::Fixed16));
+    }
+  }
+  if (this->OpaqueDepthTexture && (depthFormat != this->OpaqueDepthFormat || depthStencil != this->OpaqueDepthStencil))
+  {
+    // made for a depth buffer of another format (a render pass was switched on or off): made again
+    this->OpaqueDepthTexture->ReleaseGraphicsResources(renWin);
+    this->OpaqueDepthCopyColorTexture->ReleaseGraphicsResources(renWin);
+    this->OpaqueDepthFramebuffer->ReleaseGraphicsResources(renWin);
+    this->OpaqueDepthTexture = nullptr;
+    this->OpaqueDepthCopyColorTexture = nullptr;
+    this->OpaqueDepthFramebuffer = nullptr;
+  }
   if (!this->OpaqueDepthTexture)
   {
+    this->OpaqueDepthFormat = depthFormat;
+    this->OpaqueDepthStencil = depthStencil;
     this->OpaqueDepthTexture = vtkSmartPointer<vtkTextureObject>::New();
     this->OpaqueDepthTexture->SetContext(renWin);
     this->OpaqueDepthTexture->SetWrapS(vtkTextureObject::ClampToEdge);
     this->OpaqueDepthTexture->SetWrapT(vtkTextureObject::ClampToEdge);
     this->OpaqueDepthTexture->SetMagnificationFilter(vtkTextureObject::Nearest);
     this->OpaqueDepthTexture->SetMinificationFilter(vtkTextureObject::Nearest);
-    if (renWin->GetStencilCapable())
+    if (depthStencil)
     {
       this->OpaqueDepthTexture->AllocateDepthStencil(width, height);
     }
     else
     {
-#ifdef GL_ES_VERSION_3_0
-      this->OpaqueDepthTexture->AllocateDepth(width, height, vtkTextureObject::Fixed24);
-#else
-      this->OpaqueDepthTexture->AllocateDepth(width, height, vtkTextureObject::Fixed32);
-#endif
+      this->OpaqueDepthTexture->AllocateDepth(width, height, depthFormat);
     }
     this->OpaqueDepthCopyColorTexture = vtkSmartPointer<vtkTextureObject>::New();
     this->OpaqueDepthCopyColorTexture->SetContext(renWin);
