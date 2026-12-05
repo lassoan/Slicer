@@ -134,7 +134,9 @@ public:
   vtkSlicerTerminologiesModuleLogic* TerminologiesModuleLogic;
 
   mutable QList<vtkIdType> DraggedSubjectHierarchyItems;
-  bool DelayedItemChangedInvoked;
+  /// Set when items are dropped in the model during a drag-and-drop operation.
+  /// The changes are applied to the subject hierarchy in finishDragAndDrop.
+  bool DropPending;
   /// Indicates that the last drag-and-drop operation was finished with dropping inside the widget.
   /// It is necessary to distinguish between internal and external drops, because internal drop
   /// results in reparenting and there are additional steps necessary to handle that (e.g., restore item selection).

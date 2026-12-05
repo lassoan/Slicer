@@ -1673,6 +1673,18 @@ bool qMRMLSubjectHierarchyTreeView::clickDecoration(QMouseEvent* e)
 }
 
 //------------------------------------------------------------------------------
+void qMRMLSubjectHierarchyTreeView::startDrag(Qt::DropActions supportedActions)
+{
+  Q_D(qMRMLSubjectHierarchyTreeView);
+  // The drag operation runs in a local event loop. Items are inserted at the drop position during the drag operation,
+  // but the original rows of moved items are only removed after the drop is finished (when the local event loop is exited),
+  // just before QAbstractItemView::startDrag returns. Therefore, the subject hierarchy can be updated from the model
+  // only after QAbstractItemView::startDrag returns, otherwise moved items could appear twice (at the original and new position).
+  this->Superclass::startDrag(supportedActions);
+  d->Model->finishDragAndDrop();
+}
+
+//------------------------------------------------------------------------------
 void qMRMLSubjectHierarchyTreeView::mousePressEvent(QMouseEvent* e)
 {
   Q_D(qMRMLSubjectHierarchyTreeView);

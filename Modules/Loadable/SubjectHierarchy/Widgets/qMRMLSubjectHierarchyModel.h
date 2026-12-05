@@ -186,6 +186,14 @@ public:
   /// \sa isAncestorItem()
   Q_INVOKABLE bool isAffiliatedItem(vtkIdType itemA, vtkIdType itemB) const;
 
+  /// Apply the result of a drag-and-drop operation to the subject hierarchy.
+  /// The view must call this method when a drag operation that it started is finished
+  /// (when QAbstractItemView::startDrag returns). At that point Qt has inserted the rows at the drop
+  /// position and removed the rows from their original position, therefore each item is in the model
+  /// only once. The update must not be done earlier, because the original rows may still be present
+  /// in the model and Qt removes the selected rows when the drag operation is finished.
+  Q_INVOKABLE virtual void finishDragAndDrop();
+
 signals:
   /// This signal is sent when a user is about to reparent an item by drag and drop
   void aboutToReparentByDragAndDrop(vtkIdType itemID, vtkIdType newParentID);

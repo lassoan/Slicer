@@ -441,6 +441,8 @@ protected:
   void mousePressEvent(QMouseEvent* e) override;
   /// Handle key press event
   void keyPressEvent(QKeyEvent* e) override;
+  /// Start drag-and-drop operation and apply its result to the subject hierarchy when it is finished
+  void startDrag(Qt::DropActions supportedActions) override;
 
   /// Apply highlight for subject hierarchy items referenced by argument items by DICOM
   /// \sa highlightReferencedItems

@@ -26,7 +26,6 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QSignalBlocker>
-#include <QTimer>
 #include <QUrl>
 
 // CTK includes
@@ -89,7 +88,7 @@ qMRMLSubjectHierarchyModelPrivate::qMRMLSubjectHierarchyModelPrivate(qMRMLSubjec
   this->LinearTransformIcon = QIcon(":/Icons/LinearTransform.png");
   this->DeformableTransformIcon = QIcon(":Icons/DeformableTransform.png");
 
-  this->DelayedItemChangedInvoked = false;
+  this->DropPending = false;
 
   qRegisterMetaType<QStandardItem*>("QStandardItem*");
 }
@@ -753,6 +752,10 @@ QMimeData* qMRMLSubjectHierarchyModel::mimeData(const QModelIndexList& indexes) 
   allColumnsIndexes = QSet<QModelIndex>(allColumnsIndexes.begin(), allColumnsIndexes.end()).values();
 
   QMimeData* mimeData = this->QStandardItemModel::mimeData(allColumnsIndexes);
+  if (!mimeData)
+  {
+    return nullptr;
+  }
   mimeData->setUrls(selectedShItemUrls);
 
   return mimeData;
@@ -1925,17 +1928,27 @@ void qMRMLSubjectHierarchyModel::onItemChanged(QStandardItem* item)
   // random, it could be the item in column 1 then the item in column 0
   if (!d->DraggedSubjectHierarchyItems.empty())
   {
-    // Item changed will be triggered multiple times in course of the drag&drop event. Setting this flag
-    // makes sure the final onItemChanged with the collected DraggedSubjectHierarchyItems is called only once.
-    if (!d->DelayedItemChangedInvoked)
-    {
-      d->DelayedItemChangedInvoked = true;
-      QTimer::singleShot(50, this, SLOT(delayedItemChanged()));
-    }
+    // Item changed is triggered multiple times in course of the drag&drop event.
+    // The changes are applied once, in finishDragAndDrop, which is called when the drag&drop operation is completed.
+    d->DropPending = true;
     return;
   }
 
   this->updateSubjectHierarchyItemFromItem(this->subjectHierarchyItemFromItem(item), item);
+}
+
+//------------------------------------------------------------------------------
+void qMRMLSubjectHierarchyModel::finishDragAndDrop()
+{
+  Q_D(qMRMLSubjectHierarchyModel);
+  if (d->DropPending)
+  {
+    this->delayedItemChanged();
+  }
+  // Reset state (also if the items were not dropped in this model, e.g., drag&drop was cancelled)
+  d->DraggedSubjectHierarchyItems.clear();
+  d->DropPending = false;
+  d->IsDroppedInside = false;
 }
 
 //------------------------------------------------------------------------------
@@ -2075,7 +2088,8 @@ void qMRMLSubjectHierarchyModel::delayedItemChanged()
         continue;
       }
       vtkIdType childItemID = this->subjectHierarchyItemFromItem(childItem);
-      if (childItemID != vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
+      // Make sure each item is listed only once, even if the model is inconsistent
+      if (childItemID != vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID && childIDs->IsId(childItemID) < 0)
       {
         childIDs->InsertNextId(childItemID);
       }
@@ -2090,10 +2104,6 @@ void qMRMLSubjectHierarchyModel::delayedItemChanged()
   {
     emit requestSelectItems(d->DraggedSubjectHierarchyItems);
   }
-  // Reset state
-  d->DraggedSubjectHierarchyItems.clear();
-  d->DelayedItemChangedInvoked = false;
-  d->IsDroppedInside = false;
 }
 
 //------------------------------------------------------------------------------
