@@ -29,6 +29,8 @@
 
 // STD includes
 #include <iostream>
+#include <string>
+#include <vector>
 
 // SegmentationCore includes
 #include "vtkSegmentation.h"
@@ -418,6 +420,91 @@ bool TestLabelmapValidation()
 }
 
 //----------------------------------------------------------------------------
+bool CheckSegmentOrder(vtkSegmentation* segmentation, const std::vector<std::string>& expectedSegmentIds)
+{
+  std::vector<std::string> segmentIds = segmentation->GetSegmentIDs();
+  if (segmentIds != expectedSegmentIds || segmentation->GetNumberOfSegments() != static_cast<int>(expectedSegmentIds.size()))
+  {
+    std::cerr << "Segment order mismatch. Expected:";
+    for (const std::string& segmentId : expectedSegmentIds)
+    {
+      std::cerr << " " << segmentId;
+    }
+    std::cerr << " Actual:";
+    for (const std::string& segmentId : segmentIds)
+    {
+      std::cerr << " " << segmentId;
+    }
+    std::cerr << std::endl;
+    return false;
+  }
+  return true;
+}
+
+//----------------------------------------------------------------------------
+bool TestReorderSegments()
+{
+  vtkNew<vtkSegmentation> segmentation;
+  segmentation->AddEmptySegment("A");
+  segmentation->AddEmptySegment("B");
+  segmentation->AddEmptySegment("C");
+  segmentation->AddEmptySegment("D");
+  if (!CheckSegmentOrder(segmentation, { "A", "B", "C", "D" }))
+  {
+    return false;
+  }
+
+  // Full reorder
+  segmentation->ReorderSegments({ "B", "A", "C", "D" });
+  if (!CheckSegmentOrder(segmentation, { "B", "A", "C", "D" }))
+  {
+    return false;
+  }
+
+  // Segment ID listed multiple times must not be added multiple times
+  segmentation->ReorderSegments({ "A", "B", "C", "D", "A" });
+  if (!CheckSegmentOrder(segmentation, { "A", "B", "C", "D" }))
+  {
+    return false;
+  }
+  segmentation->ReorderSegments({ "B", "A", "C", "D", "B" });
+  if (!CheckSegmentOrder(segmentation, { "B", "A", "C", "D" }))
+  {
+    return false;
+  }
+
+  // Requested list is longer than the segment list and starts with the current order
+  segmentation->ReorderSegments({ "B", "A", "C", "D", "D", "C" });
+  if (!CheckSegmentOrder(segmentation, { "B", "A", "C", "D" }))
+  {
+    return false;
+  }
+
+  // Moving segments that match the beginning of the current order moves them to the end
+  segmentation->ReorderSegments({ "B", "A" });
+  if (!CheckSegmentOrder(segmentation, { "C", "D", "B", "A" }))
+  {
+    return false;
+  }
+
+  // Move multiple segments before a segment, with repeated and non-existing segment IDs
+  segmentation->ReorderSegments({ "A", "nonexistent", "B", "A" }, "D");
+  if (!CheckSegmentOrder(segmentation, { "C", "A", "B", "D" }))
+  {
+    return false;
+  }
+
+  // Move segments before a segment that is moved
+  segmentation->ReorderSegments({ "C", "D" }, "C");
+  if (!CheckSegmentOrder(segmentation, { "A", "B", "C", "D" }))
+  {
+    return false;
+  }
+
+  return true;
+}
+
+//----------------------------------------------------------------------------
 int vtkSegmentationTest2(int vtkNotUsed(argc), char* vtkNotUsed(argv)[])
 {
   // Register converter rules
@@ -450,6 +537,11 @@ int vtkSegmentationTest2(int vtkNotUsed(argc), char* vtkNotUsed(argv)[])
   }
 
   if (!TestLabelmapValidation())
+  {
+    return EXIT_FAILURE;
+  }
+
+  if (!TestReorderSegments())
   {
     return EXIT_FAILURE;
   }

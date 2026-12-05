@@ -3769,9 +3769,11 @@ bool vtkMRMLSubjectHierarchyNode::ReorderItemChildren(vtkIdType parentItemID, vt
     return false;
   }
 
-  // Reparent child items
-  std::set<vtkSubjectHierarchyItem*> modifiedParentItems;
-  for (int childIDIndex = 0; childIDIndex < childIDs->GetNumberOfIds(); ++childIDIndex)
+  // Get the list of child items in the requested order.
+  // An item listed multiple times is only used once, otherwise it would be added as a child multiple times.
+  std::vector<vtkSubjectHierarchyItem*> requestedChildItems;
+  std::set<vtkSubjectHierarchyItem*> requestedChildItemsSet;
+  for (int childIDIndex = 0; childIDIndex < (childIDs ? childIDs->GetNumberOfIds() : 0); ++childIDIndex)
   {
     vtkIdType childID = childIDs->GetId(childIDIndex);
     vtkSubjectHierarchyItem* childItem = this->Internal->SceneItem->FindChildByID(childID);
@@ -3780,6 +3782,18 @@ bool vtkMRMLSubjectHierarchyNode::ReorderItemChildren(vtkIdType parentItemID, vt
       vtkErrorMacro("ReorderItemChildren: Failed to find non-scene subject hierarchy item by ID " << childID);
       continue;
     }
+    if (!requestedChildItemsSet.insert(childItem).second)
+    {
+      vtkWarningMacro("ReorderItemChildren: Subject hierarchy item " << childID << " is listed multiple times, only the first occurrence is used");
+      continue;
+    }
+    requestedChildItems.push_back(childItem);
+  }
+
+  // Reparent child items
+  std::set<vtkSubjectHierarchyItem*> modifiedParentItems;
+  for (vtkSubjectHierarchyItem* childItem : requestedChildItems)
+  {
     vtkSubjectHierarchyItem* formerParentItem = childItem->Parent;
     if (formerParentItem == parentItem)
     {
@@ -3817,16 +3831,17 @@ bool vtkMRMLSubjectHierarchyNode::ReorderItemChildren(vtkIdType parentItemID, vt
 
   // Reorder child items
   vtkSubjectHierarchyItem::ChildVector reorderedChildren;
-  for (int childIDIndex = 0; childIDIndex < childIDs->GetNumberOfIds(); ++childIDIndex)
+  for (vtkSubjectHierarchyItem* childItem : requestedChildItems)
   {
-    vtkIdType childID = childIDs->GetId(childIDIndex);
-    vtkSubjectHierarchyItem* childItem = this->Internal->SceneItem->FindChildByID(childID);
-    if (!childItem)
-    {
-      vtkErrorMacro("ReorderItemChildren: Failed to find non-scene subject hierarchy item by ID " << childID);
-      continue;
-    }
     reorderedChildren.push_back(childItem);
+  }
+  // Current children that are not listed in childIDs are moved to the end
+  for (const vtkSmartPointer<vtkSubjectHierarchyItem>& childItem : parentItem->Children)
+  {
+    if (requestedChildItemsSet.find(childItem.GetPointer()) == requestedChildItemsSet.end())
+    {
+      reorderedChildren.push_back(childItem);
+    }
   }
 
   // Compare parentItem->Children to reorderedChildren
