@@ -149,7 +149,20 @@ public:
 
   Qt::DropActions supportedDropActions() const override;
   QMimeData* mimeData(const QModelIndexList& indexes) const override;
+  /// Move the dragged items to the drop position in the subject hierarchy.
+  /// Unlike the base class implementation, it does not insert a copy of the dragged rows at the drop position.
+  /// The items are moved in the subject hierarchy (when the event loop is reached, because plugins may perform long
+  /// operations or show popups when items are moved) and then the model is updated from the subject hierarchy.
+  /// Therefore, each item is always in the model only once, and nothing depends on when the view finishes the
+  /// drag-and-drop operation.
+  /// \sa removeRows()
   bool dropMimeData(const QMimeData* data, Qt::DropAction action, int row, int column, const QModelIndex& parent) override;
+  /// Rows cannot be removed using this method, it always returns false. Rows are only removed when the corresponding
+  /// items are removed from the subject hierarchy.
+  /// Views call this method to remove the dragged rows from their original position when a drag-and-drop operation
+  /// with move action is finished (which may be long after the items are dropped), but dropMimeData already moves the items.
+  /// \sa dropMimeData()
+  bool removeRows(int row, int count, const QModelIndex& parent = QModelIndex()) override;
 
   Q_INVOKABLE virtual void setMRMLScene(vtkMRMLScene* scene);
   Q_INVOKABLE vtkMRMLScene* mrmlScene() const;
@@ -226,6 +239,7 @@ protected slots:
   virtual void onMRMLNodeRemoved(vtkMRMLNode* node);
 
   virtual void onItemChanged(QStandardItem* item);
+  /// Move the items that were dropped in the model (see dropMimeData) to the drop position in the subject hierarchy.
   virtual void delayedItemChanged();
 
   /// Recompute the number of columns in the model. Called when a [some]Column property is set.

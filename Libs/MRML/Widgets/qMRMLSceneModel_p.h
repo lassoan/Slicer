@@ -34,8 +34,10 @@
 
 // Qt includes
 class QStandardItemModel;
+#include <QByteArray>
 #include <QFlags>
 #include <QMap>
+#include <QStringList>
 
 // qMRML includes
 #include "qMRMLSceneModel.h"
@@ -72,6 +74,9 @@ public:
   void listenNodeModifiedEvent();
   void reparentItems(QList<QStandardItem*>& children, int newIndex, QStandardItem* newParent);
 
+  /// Get the data that the model stores in the mime data for the dragged rows.
+  QByteArray draggedData(const QMimeData* mimeData) const;
+
   /// This method is called by qMRMLSceneModel::populateScene() to speed up
   /// the loading of large scene. By explicitly specifying the \a index, it
   /// skips repetitive scene traversal calls caused by
@@ -95,8 +100,14 @@ public:
   QIcon PartiallyVisibleIcon;
 
   vtkWeakPointer<vtkMRMLScene> MRMLScene;
-  QStandardItem* DraggedItem;
-  mutable QList<vtkMRMLNode*> DraggedNodes;
+  /// Nodes of the current drag-and-drop operation and the data that is stored in the mime data for them.
+  /// Set in mimeData, when the drag-and-drop operation is started.
+  mutable QStringList DraggedNodeIDs;
+  mutable QByteArray DraggedData;
+  /// Nodes that were dropped in the model and have not been reparented in the scene yet (see dropMimeData).
+  QStringList DroppedNodeIDs;
+  /// The node that will be the parent of the dropped nodes (empty: the scene).
+  QString DropParentNodeID;
   QList<vtkMRMLNode*> MisplacedNodes;
   // We keep a list of QStandardItem instead of vtkMRMLNode* because they are
   // likely to be unreachable when browsing the model

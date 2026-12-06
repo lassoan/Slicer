@@ -26,7 +26,6 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QSignalBlocker>
-#include <QTimer>
 #include <QUrl>
 
 // CTK includes
@@ -58,6 +57,10 @@
 #include "qSlicerSubjectHierarchyAbstractPlugin.h"
 #include "qSlicerSubjectHierarchyDefaultPlugin.h"
 
+// STD includes
+#include <algorithm>
+#include <vector>
+
 //------------------------------------------------------------------------------
 qMRMLSubjectHierarchyModelPrivate::qMRMLSubjectHierarchyModelPrivate(qMRMLSubjectHierarchyModel& object)
   : q_ptr(&object)
@@ -72,7 +75,8 @@ qMRMLSubjectHierarchyModelPrivate::qMRMLSubjectHierarchyModelPrivate(qMRMLSubjec
   , SubjectHierarchyNode(nullptr)
   , MRMLScene(nullptr)
   , TerminologiesModuleLogic(nullptr)
-  , IsDroppedInside(false)
+  , DropParentItem(vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
+  , DropBeforeItem(vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
 {
   this->CallBack = vtkSmartPointer<vtkCallbackCommand>::New();
   this->PendingItemModified = -1; // -1 means not updating
@@ -88,8 +92,6 @@ qMRMLSubjectHierarchyModelPrivate::qMRMLSubjectHierarchyModelPrivate(qMRMLSubjec
   this->FolderTransformIcon = QIcon(":/Icons/FolderTransform.png");
   this->LinearTransformIcon = QIcon(":/Icons/LinearTransform.png");
   this->DeformableTransformIcon = QIcon(":Icons/DeformableTransform.png");
-
-  this->DelayedItemChangedInvoked = false;
 
   qRegisterMetaType<QStandardItem*>("QStandardItem*");
 }
@@ -251,50 +253,14 @@ qSlicerSubjectHierarchyAbstractPlugin* qMRMLSubjectHierarchyModelPrivate::plugin
 }
 
 //------------------------------------------------------------------------------
-void qMRMLSubjectHierarchyModelPrivate::completePendingDragAndDropReverts(QMap<vtkIdType, qMRMLSubjectHierarchyModelPrivate::ItemDragInfo>& itemsDragInfo)
+QList<QUrl> qMRMLSubjectHierarchyModelPrivate::urlsFromSubjectHierarchyItems(const QList<vtkIdType>& itemIDs)
 {
-  Q_Q(qMRMLSubjectHierarchyModel);
-  for (auto itemDragInfoIt = itemsDragInfo.begin(); itemDragInfoIt != itemsDragInfo.end();)
+  QList<QUrl> urls;
+  for (const vtkIdType& itemID : itemIDs)
   {
-    if (!itemDragInfoIt->revert)
-    {
-      ++itemDragInfoIt;
-      continue;
-    }
-
-    QStandardItem* draggedShItem = q->itemFromSubjectHierarchyItem(itemDragInfoIt.key());
-    QStandardItem* parentItem = q->itemFromSubjectHierarchyItem(itemDragInfoIt->parentItemID);
-    if (!draggedShItem || !parentItem)
-    {
-      // could not revert drag-and-drop
-      ++itemDragInfoIt;
-      continue;
-    }
-
-    QStandardItem* newParentItem = q->itemFromSubjectHierarchyItem(itemDragInfoIt->originalParentItemID);
-    if (!newParentItem)
-    {
-      newParentItem = q->subjectHierarchySceneItem();
-      if (!newParentItem)
-      {
-        // scene is not set yet
-        continue;
-      }
-    }
-    // If the item has no parent, then it means it hasn't been put into the hierarchy yet and it will do it automatically
-    if (parentItem && parentItem != newParentItem)
-    {
-      int newIndex = itemDragInfoIt->originalIndexUnderParent;
-      if (parentItem != newParentItem || newIndex != draggedShItem->row())
-      {
-        // Reparent items
-        QList<QStandardItem*> children = parentItem->takeRow(draggedShItem->row());
-        newParentItem->insertRow(newIndex, children);
-      }
-    }
-
-    itemDragInfoIt = itemsDragInfo.erase(itemDragInfoIt);
+    urls.push_back(QUrl(QString("mrml://scene/subjecthierarchy/item?id=%1").arg(itemID)));
   }
+  return urls;
 }
 
 //------------------------------------------------------------------------------
@@ -372,7 +338,7 @@ void qMRMLSubjectHierarchyModel::setSubjectHierarchyNode(vtkMRMLSubjectHierarchy
 
   // Remove all items
   const int oldColumnCount = this->columnCount();
-  this->removeRows(0, this->rowCount());
+  this->QStandardItemModel::removeRows(0, this->rowCount());
   this->setColumnCount(oldColumnCount);
 
   // Update whole subject hierarchy
@@ -727,12 +693,10 @@ QMimeData* qMRMLSubjectHierarchyModel::mimeData(const QModelIndexList& indexes) 
 {
   Q_D(const qMRMLSubjectHierarchyModel);
   d->DraggedSubjectHierarchyItems.clear();
-  const_cast<qMRMLSubjectHierarchyModelPrivate*>(d)->IsDroppedInside = false;
   if (!indexes.size())
   {
     return nullptr;
   }
-  QList<QUrl> selectedShItemUrls;
   QModelIndexList allColumnsIndexes;
   for (const QModelIndex& index : indexes)
   {
@@ -743,17 +707,19 @@ QMimeData* qMRMLSubjectHierarchyModel::mimeData(const QModelIndexList& indexes) 
     }
     if (index.column() == 0) // Prevent duplicate IDs
     {
-      vtkIdType itemId = this->subjectHierarchyItemFromIndex(index);
-      d->DraggedSubjectHierarchyItems << itemId;
-      QString urlString = QString("mrml://scene/subjecthierarchy/item?id=%1").arg(itemId);
-      selectedShItemUrls.push_back(QUrl(urlString));
+      d->DraggedSubjectHierarchyItems << this->subjectHierarchyItemFromIndex(index);
     }
   }
   // Remove duplicates (mixes up order of items)
   allColumnsIndexes = QSet<QModelIndex>(allColumnsIndexes.begin(), allColumnsIndexes.end()).values();
 
   QMimeData* mimeData = this->QStandardItemModel::mimeData(allColumnsIndexes);
-  mimeData->setUrls(selectedShItemUrls);
+  if (!mimeData)
+  {
+    d->DraggedSubjectHierarchyItems.clear();
+    return nullptr;
+  }
+  mimeData->setUrls(d->urlsFromSubjectHierarchyItems(d->DraggedSubjectHierarchyItems));
 
   return mimeData;
 }
@@ -768,10 +734,64 @@ bool qMRMLSubjectHierarchyModel::dropMimeData(const QMimeData* data, Qt::DropAct
   {
     return false;
   }
+  // Only items that are dragged from this model can be dropped
+  const QList<QUrl> draggedUrls = d->urlsFromSubjectHierarchyItems(d->DraggedSubjectHierarchyItems);
+  const QList<QUrl> droppedUrls = data ? data->urls() : QList<QUrl>();
+  if (action != Qt::MoveAction || draggedUrls.empty() || !std::equal(droppedUrls.begin(), droppedUrls.end(), draggedUrls.begin(), draggedUrls.end()))
+  {
+    return false;
+  }
+  // Make sure that a previous drop is applied before this one
+  this->delayedItemChanged();
   // We want to do drag&drop only into the first item of a line (and not on a random column)
-  d->IsDroppedInside = true;
-  bool res = this->Superclass::dropMimeData(data, action, row, 0, parent.sibling(parent.row(), 0));
-  return res;
+  QStandardItem* newParentItem = this->itemFromIndex(parent.sibling(parent.row(), 0));
+  vtkIdType newParentItemID = this->subjectHierarchyItemFromItem(newParentItem);
+  if (newParentItemID == vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
+  {
+    return false;
+  }
+
+  // The dropped items are inserted before the first item at or after the drop position that is not dragged.
+  // If there is no such item (or the items are dropped on the parent item) then they will be the last children.
+  vtkIdType beforeItemID = vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID;
+  for (int childRow = row; childRow >= 0 && childRow < newParentItem->rowCount(); ++childRow)
+  {
+    vtkIdType childItemID = this->subjectHierarchyItemFromItem(newParentItem->child(childRow));
+    if (childItemID != vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID && !d->DraggedSubjectHierarchyItems.contains(childItemID))
+    {
+      beforeItemID = childItemID;
+      break;
+    }
+  }
+
+  // The base class implementation is not called, because it would insert a copy of the dragged rows at the drop position
+  // and the view would remove the original rows only when the drag-and-drop operation is finished. The dragged items would
+  // be in the model twice for an unknown amount of time (on some platforms the drag-and-drop operation is finished long
+  // after the drop). Instead, the model is left unchanged, the items are moved in the subject hierarchy, and the model is
+  // updated from the subject hierarchy as usual. The view still requests removal of the original rows when the
+  // drag-and-drop operation is finished, but removeRows ignores it.
+  //
+  // The items are moved when the event loop is reached, and not immediately, because this method is called
+  // during the drag-and-drop operation and plugins may perform long operations or show popups when an item is moved.
+  // The result does not depend on when this happens, because the model is not changed until then.
+  d->DroppedSubjectHierarchyItems = d->DraggedSubjectHierarchyItems;
+  d->DraggedSubjectHierarchyItems.clear();
+  d->DropParentItem = newParentItemID;
+  d->DropBeforeItem = beforeItemID;
+  QMetaObject::invokeMethod(this, "delayedItemChanged", Qt::QueuedConnection);
+  return true;
+}
+
+//------------------------------------------------------------------------------
+bool qMRMLSubjectHierarchyModel::removeRows(int row, int count, const QModelIndex& parent)
+{
+  Q_UNUSED(row);
+  Q_UNUSED(count);
+  Q_UNUSED(parent);
+  // Rows are only removed when items are removed from the subject hierarchy.
+  // Views call this method when a drag-and-drop operation is finished, to remove the dragged rows from their original
+  // position, but the dragged items are moved by dropMimeData.
+  return false;
 }
 
 //------------------------------------------------------------------------------
@@ -788,7 +808,7 @@ void qMRMLSubjectHierarchyModel::rebuildFromSubjectHierarchy()
   {
     // Remove all items
     const int oldColumnCount = this->columnCount();
-    this->removeRows(0, this->rowCount());
+    this->QStandardItemModel::removeRows(0, this->rowCount());
     this->setColumnCount(oldColumnCount);
     return;
   }
@@ -1305,63 +1325,10 @@ void qMRMLSubjectHierarchyModel::updateSubjectHierarchyItemFromItem(vtkIdType sh
   this->updateSubjectHierarchyItemFromItemData(shItemID, item);
   // node->EndModify(wasModifying);
 
-  // the following only applies to tree hierarchies
-  if (!this->canBeAChild(shItemID))
-  {
-    return;
-  }
-
-  Q_ASSERT(shItemID != this->subjectHierarchyItemFromItem(item->parent()));
-
-  QStandardItem* parentItem = item->parent();
-  int columnCount = parentItem ? parentItem->columnCount() : 0;
-  // Don't do the following if the row is not complete (reparenting an incomplete row might lead to errors;
-  // if there is no child yet for a given column, it will get there next time updateNodeFromItem is called).
-  // updateNodeFromItem is called for every item drag&dropped (we ensure that all the indexes of the row are
-  // reparented when entering the d&d function)
-  for (int col = 0; col < columnCount; ++col)
-  {
-    if (parentItem->child(item->row(), col) == nullptr)
-    {
-      return;
-    }
-  }
-
-  // Set item parent
-  vtkIdType parentItemID = this->subjectHierarchyItemFromItem(parentItem);
-  if (this->parentSubjectHierarchyItem(shItemID) != parentItemID)
-  {
-    // Parent changed, need to reparent the subject hierarchy item in the node
-    emit aboutToReparentByDragAndDrop(shItemID, parentItemID);
-    if (this->reparent(shItemID, parentItemID))
-    {
-      emit reparentedByDragAndDrop(shItemID, parentItemID);
-      emit requestExpandItem(parentItemID);
-    }
-    else
-    {
-      this->updateItemFromSubjectHierarchyItem(item, shItemID, item->column());
-    }
-  }
-
-  // Set item position within parent
-  if (this->subjectHierarchyItemIndex(shItemID) != item->row())
-  {
-    // Moved within parent, need to re-order subject hierarchy item in the node
-    int oldRow = this->subjectHierarchyItemIndex(shItemID);
-    int newRow = item->row();
-    // When moving down, the item before which this item needs to be inserted was one row down
-    int insertBeforeRow = (newRow > oldRow ? newRow + 1 : newRow);
-    const int numberOfChildren = d->SubjectHierarchyNode->GetNumberOfItemChildren(parentItemID);
-    if (insertBeforeRow > numberOfChildren)
-    {
-      insertBeforeRow = numberOfChildren;
-    }
-    if (!this->moveToRow(shItemID, insertBeforeRow))
-    {
-      this->updateItemFromSubjectHierarchyItem(item, shItemID, item->column());
-    }
-  }
+  // The parent of the item and its position within the parent are not updated from the model, because rows of the model
+  // are only moved when the model is updated from the subject hierarchy (drag-and-drop does not move rows in the model
+  // either, see dropMimeData). While several items are changed in the subject hierarchy, the rows of the model may be
+  // temporarily at different positions, and that must not be written back into the subject hierarchy.
 }
 
 //------------------------------------------------------------------------------
@@ -1633,7 +1600,7 @@ void qMRMLSubjectHierarchyModel::onSubjectHierarchyItemAboutToBeRemoved(vtkIdTyp
         d->Orphans.removeAll(orphans);
       }
     }
-    this->removeRow(itemIndexes[0].row(), itemIndexes[0].parent());
+    this->QStandardItemModel::removeRows(itemIndexes[0].row(), 1, itemIndexes[0].parent());
   }
 }
 
@@ -1921,19 +1888,6 @@ void qMRMLSubjectHierarchyModel::onItemChanged(QStandardItem* item)
     ++d->PendingItemModified;
     return;
   }
-  // When a drag&drop occurs, the order of the items called with onItemChanged is
-  // random, it could be the item in column 1 then the item in column 0
-  if (!d->DraggedSubjectHierarchyItems.empty())
-  {
-    // Item changed will be triggered multiple times in course of the drag&drop event. Setting this flag
-    // makes sure the final onItemChanged with the collected DraggedSubjectHierarchyItems is called only once.
-    if (!d->DelayedItemChangedInvoked)
-    {
-      d->DelayedItemChangedInvoked = true;
-      QTimer::singleShot(50, this, SLOT(delayedItemChanged()));
-    }
-    return;
-  }
 
   this->updateSubjectHierarchyItemFromItem(this->subjectHierarchyItemFromItem(item), item);
 }
@@ -1943,157 +1897,170 @@ void qMRMLSubjectHierarchyModel::delayedItemChanged()
 {
   Q_D(qMRMLSubjectHierarchyModel);
 
+  // Get the dropped items and the drop position. The stored drop is cleared to make sure it is only applied once.
+  QList<vtkIdType> droppedShItemIDs;
+  droppedShItemIDs.swap(d->DroppedSubjectHierarchyItems);
+  const vtkIdType newParentShItemID = d->DropParentItem;
+  const vtkIdType beforeShItemID = d->DropBeforeItem;
+  if (droppedShItemIDs.empty())
+  {
+    // No items have been dropped (or the drop has been applied already)
+    return;
+  }
   if (!d->SubjectHierarchyNode)
   {
     qCritical() << Q_FUNC_INFO << ": Invalid subject hierarchy";
     return;
   }
-
-  // Update order of items in the subject hierarchy node from the current order in the model.
-  // First collect all information about the drag-and-drops (so that later we can undo the failed ones),
-  // then update the subject hierarchy node with the new order,
-  // finally let plugins finalize or request revert of the drag-and-drop.
-
-  // List to preserve order of drag-and-drops (QMap does not preserve order)
-  QList<vtkIdType> draggedShItemIds;
-  QMap<vtkIdType, qMRMLSubjectHierarchyModelPrivate::ItemDragInfo> itemsDragInfo;
-
-  // Get parents of all dragged items
-  std::vector<QStandardItem*> draggedParentShItems;
-  for (const vtkIdType& draggedShItemID : d->DraggedSubjectHierarchyItems)
+  if (!this->itemFromSubjectHierarchyItem(newParentShItemID) || !this->canBeAParent(newParentShItemID))
   {
-    QStandardItem* draggedShItem = this->itemFromSubjectHierarchyItem(draggedShItemID);
-    if (!draggedShItem)
-    {
-      continue;
-    }
-    QStandardItem* draggedParentShItem = draggedShItem->parent();
-    if (!draggedParentShItem)
-    {
-      continue;
-    }
+    // The item that the items were dropped into has been removed since then or it cannot be a parent
+    return;
+  }
 
-    // Don't do the following if the row is not complete (reparenting an incomplete row might lead to errors;
-    // if there is no child yet for a given column, it will get there next time updateNodeFromItem is called).
-    // updateNodeFromItem is called for every item drag&dropped (we ensure that all the indexes of the row are
-    // reparented when entering the d&d function)
-    bool incompleteItem = false;
-    int columnCount = draggedParentShItem->columnCount();
-    for (int col = 0; col < columnCount; ++col)
+  // Get the items to move and the plugins that move them
+  QList<vtkIdType> shItemIDsToMove;
+  for (const vtkIdType& droppedShItemID : droppedShItemIDs)
+  {
+    if (!this->itemFromSubjectHierarchyItem(droppedShItemID))
     {
-      if (draggedParentShItem->child(draggedShItem->row(), col) == nullptr)
+      // The item has been removed since it was dropped
+      continue;
+    }
+    if (this->isAncestorItem(newParentShItemID, droppedShItemID))
+    {
+      // An item cannot be moved into itself or into its descendants
+      continue;
+    }
+    bool ancestorDropped = false;
+    for (const vtkIdType& otherDroppedShItemID : droppedShItemIDs)
+    {
+      if (otherDroppedShItemID != droppedShItemID && this->isAncestorItem(droppedShItemID, otherDroppedShItemID))
       {
-        incompleteItem = true;
+        ancestorDropped = true;
         break;
       }
     }
-    if (incompleteItem)
+    if (ancestorDropped)
     {
+      // The item is moved with its ancestor, it remains the child of its current parent
       continue;
     }
-
-    vtkIdType oldParentShItemID = this->parentSubjectHierarchyItem(draggedShItemID);
-    vtkIdType newParentShItemID = this->subjectHierarchyItemFromItem(draggedParentShItem);
-
-    qMRMLSubjectHierarchyModelPrivate::ItemDragInfo dragInfo;
-    dragInfo.parentItemID = newParentShItemID;
-    dragInfo.originalParentItemID = oldParentShItemID;
-    dragInfo.originalIndexUnderParent = this->subjectHierarchyItemIndex(draggedShItemID);
-    itemsDragInfo[draggedShItemID] = dragInfo;
-
-    if (!this->canBeAParent(newParentShItemID))
-    {
-      itemsDragInfo[draggedShItemID].revert = true;
-      continue;
-    }
-
-    // If dropped from within the subject hierarchy tree
-    qSlicerSubjectHierarchyAbstractPlugin* selectedPlugin = d->pluginForReparenting(draggedShItemID, oldParentShItemID, newParentShItemID);
+    shItemIDsToMove.push_back(droppedShItemID);
+  }
+  // Keep the order of the items (the view provides the dragged items in the order they were selected)
+  std::stable_sort(shItemIDsToMove.begin(),
+                   shItemIDsToMove.end(),
+                   [this](vtkIdType itemA, vtkIdType itemB) { return this->subjectHierarchyItemIndex(itemA) < this->subjectHierarchyItemIndex(itemB); });
+  QList<qSlicerSubjectHierarchyAbstractPlugin*> plugins;
+  for (int itemIndex = 0; itemIndex < shItemIDsToMove.size(); /* incremented in the loop */)
+  {
+    const vtkIdType shItemID = shItemIDsToMove[itemIndex];
+    qSlicerSubjectHierarchyAbstractPlugin* selectedPlugin = d->pluginForReparenting(shItemID, this->parentSubjectHierarchyItem(shItemID), newParentShItemID);
     if (!selectedPlugin)
     {
-      itemsDragInfo[draggedShItemID].revert = true;
+      // The item cannot be moved to the new parent
+      shItemIDsToMove.removeAt(itemIndex);
       continue;
     }
-
-    itemsDragInfo[draggedShItemID].plugin = selectedPlugin;
-    draggedShItemIds.push_back(draggedShItemID);
-
+    plugins.push_back(selectedPlugin);
     // Notify observers before MRML update
-    emit aboutToReparentByDragAndDrop(draggedShItemID, newParentShItemID);
-
-    if (oldParentShItemID != vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
-    {
-      // Skip if already added
-      if (std::find(draggedParentShItems.begin(), draggedParentShItems.end(), draggedParentShItem) != draggedParentShItems.end())
-      {
-        continue;
-      }
-      draggedParentShItems.push_back(draggedParentShItem);
-    }
+    emit aboutToReparentByDragAndDrop(shItemID, newParentShItemID);
+    ++itemIndex;
   }
 
-  // Revert invalid or unneeded drag-and-drops now to minimize unnecessary item reorderings
-  d->completePendingDragAndDropReverts(itemsDragInfo);
-
-  // Notify plugin about reparenting
-  for (vtkIdType draggedShItemID : draggedShItemIds)
+  // Have the selected plugins reparent the items
+  QList<vtkIdType> movedShItemIDs;
+  for (int itemIndex = 0; itemIndex < shItemIDsToMove.size(); ++itemIndex)
   {
-    vtkIdType newParentShItemID = itemsDragInfo[draggedShItemID].parentItemID;
-    qSlicerSubjectHierarchyAbstractPlugin* selectedPlugin = itemsDragInfo[draggedShItemID].plugin;
-
-    // Have the selected plugin reparent the node
-    bool successfullyReparentedByPlugin = selectedPlugin && selectedPlugin->reparentItemInsideSubjectHierarchy(draggedShItemID, newParentShItemID);
-    if (!successfullyReparentedByPlugin)
+    const vtkIdType shItemID = shItemIDsToMove[itemIndex];
+    if (!this->itemFromSubjectHierarchyItem(shItemID))
     {
-      // The plugin requested revert of the drag-and-drop. This is not necessarily an error, for example drag-and-drop may trigger an import operation that
-      // leaves the original node in place.
-      itemsDragInfo[draggedShItemID].revert = true;
+      // The item has been removed while the previous items were reparented
       continue;
     }
-
-    // Notify observers after MRML update
-    emit reparentedByDragAndDrop(draggedShItemID, newParentShItemID);
+    const vtkIdType oldParentShItemID = this->parentSubjectHierarchyItem(shItemID);
+    std::vector<vtkIdType> childIDsBeforeReparenting;
+    d->SubjectHierarchyNode->GetItemChildren(newParentShItemID, childIDsBeforeReparenting);
+    const bool reparented = plugins[itemIndex]->reparentItemInsideSubjectHierarchy(shItemID, newParentShItemID);
+    if (reparented)
+    {
+      // Notify observers after MRML update
+      emit reparentedByDragAndDrop(shItemID, newParentShItemID);
+    }
+    if (!this->itemFromSubjectHierarchyItem(newParentShItemID))
+    {
+      // The new parent has been removed
+      return;
+    }
+    // If the plugin did not move the item to the new parent then the item stays at its original position.
+    // This is not necessarily an error, for example drag-and-drop may trigger an import operation that
+    // leaves the original node in place.
+    if ((reparented || oldParentShItemID == newParentShItemID) && this->itemFromSubjectHierarchyItem(shItemID))
+    {
+      movedShItemIDs.push_back(shItemID);
+    }
+    // The plugin may have added new items to the new parent instead of moving the item. For example, a segment that is
+    // moved to another segmentation gets a new item, and a node that is imported into a segmentation gets an item for
+    // each imported segment. These items are moved to the drop position, too.
+    std::vector<vtkIdType> childIDsAfterReparenting;
+    d->SubjectHierarchyNode->GetItemChildren(newParentShItemID, childIDsAfterReparenting);
+    for (const vtkIdType& childID : childIDsAfterReparenting)
+    {
+      if (std::find(childIDsBeforeReparenting.begin(), childIDsBeforeReparenting.end(), childID) == childIDsBeforeReparenting.end() && !movedShItemIDs.contains(childID))
+      {
+        movedShItemIDs.push_back(childID);
+      }
+    }
   }
 
-  // Revert failed drag-and-drops
-  d->completePendingDragAndDropReverts(itemsDragInfo);
-
-  // Update children order in the subject hierarchy node for each parent
-  // All children items of a parent item are reordered at once, because if we only
-  // move a single item then the first change triggers an update of the model from the
-  // subject hierarchy node, overwriting the order in the model.
-  for (QStandardItem* draggedParentShItem : draggedParentShItems)
+  if (!movedShItemIDs.empty())
   {
-    vtkIdType parentItemID = this->subjectHierarchyItemFromItem(draggedParentShItem);
+    // Move the items to the drop position.
+    // All children of the parent item are reordered at once, because if we only
+    // move a single item then the first change triggers an update of the model from the
+    // subject hierarchy node, and the other items would have to be moved relative to the updated order.
+    std::vector<vtkIdType> currentChildIDs;
+    d->SubjectHierarchyNode->GetItemChildren(newParentShItemID, currentChildIDs);
     vtkNew<vtkIdList> childIDs;
-    // Get all children of the dragged parent item
-    for (int row = 0; row < draggedParentShItem->rowCount(); ++row)
+    bool movedItemsAdded = false;
+    for (const vtkIdType& currentChildID : currentChildIDs)
     {
-      QStandardItem* childItem = draggedParentShItem->child(row);
-      if (!childItem)
+      if (movedShItemIDs.contains(currentChildID))
       {
         continue;
       }
-      vtkIdType childItemID = this->subjectHierarchyItemFromItem(childItem);
-      if (childItemID != vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
+      if (currentChildID == beforeShItemID)
       {
-        childIDs->InsertNextId(childItemID);
+        for (const vtkIdType& movedShItemID : movedShItemIDs)
+        {
+          childIDs->InsertNextId(movedShItemID);
+        }
+        movedItemsAdded = true;
+      }
+      childIDs->InsertNextId(currentChildID);
+    }
+    if (!movedItemsAdded)
+    {
+      for (const vtkIdType& movedShItemID : movedShItemIDs)
+      {
+        childIDs->InsertNextId(movedShItemID);
       }
     }
     // Reorder item children in the subject hierarchy node
-    d->SubjectHierarchyNode->ReorderItemChildren(parentItemID, childIDs);
+    d->SubjectHierarchyNode->ReorderItemChildren(newParentShItemID, childIDs);
   }
 
-  // Re-select dropped items.
-  // Only needed if drag-and-dropping inside the widget (reparenting removes selection).
-  if (d->IsDroppedInside)
+  // Re-select dropped items (reparenting removes selection)
+  QList<vtkIdType> shItemIDsToSelect = movedShItemIDs;
+  for (const vtkIdType& droppedShItemID : droppedShItemIDs)
   {
-    emit requestSelectItems(d->DraggedSubjectHierarchyItems);
+    if (this->itemFromSubjectHierarchyItem(droppedShItemID) && !shItemIDsToSelect.contains(droppedShItemID))
+    {
+      shItemIDsToSelect.push_back(droppedShItemID);
+    }
   }
-  // Reset state
-  d->DraggedSubjectHierarchyItems.clear();
-  d->DelayedItemChangedInvoked = false;
-  d->IsDroppedInside = false;
+  emit requestSelectItems(shItemIDsToSelect);
 }
 
 //------------------------------------------------------------------------------

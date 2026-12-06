@@ -1,7 +1,9 @@
 #-----------------------------------------------------------------------------
 set(EXTENSION_TEST_PYTHON_SCRIPTS
+  SubjectHierarchyDragAndDropTest.py
   SubjectHierarchyFolderOpacityTest.py
   SubjectHierarchyFoldersTest1.py
+  SubjectHierarchyMouseDragAndDropTest.py
   SubjectHierarchyRepeatedItemsTest.py
   )
 
@@ -43,3 +45,9 @@ foreach(scriptName ${EXTENSION_TEST_PYTHON_SCRIPTS})
     TESTNAME_PREFIX nomainwindow_
     )
 endforeach()
+
+# Drag-and-drop can only be simulated with mouse events if Qt's own drag loop is used,
+# and not the drag loop of the operating system.
+set_tests_properties(py_nomainwindow_SubjectHierarchyMouseDragAndDropTest PROPERTIES
+  ENVIRONMENT "QT_QPA_PLATFORM=minimal"
+  )

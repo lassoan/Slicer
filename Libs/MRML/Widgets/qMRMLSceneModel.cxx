@@ -20,7 +20,8 @@
 
 // Qt includes
 #include <QDebug>
-#include <QTimer>
+#include <QMimeData>
+#include <QSet>
 
 // CTK includes
 #include <ctkUtils.h>
@@ -37,6 +38,7 @@
 
 // VTK includes
 #include <vtkCollection.h>
+#include <vtkSmartPointer.h>
 
 // STD includes
 
@@ -61,8 +63,6 @@ qMRMLSceneModelPrivate::qMRMLSceneModelPrivate(qMRMLSceneModel& object)
   this->HiddenIcon = QIcon(":Icons/VisibleOff.png");
   this->VisibleIcon = QIcon(":Icons/VisibleOn.png");
   this->PartiallyVisibleIcon = QIcon(":Icons/VisiblePartially.png");
-
-  this->DraggedItem = nullptr;
 
   qRegisterMetaType<QStandardItem*>("QStandardItem*");
 }
@@ -242,6 +242,18 @@ bool qMRMLSceneModelPrivate::isExtraItem(const QStandardItem* item) const
 {
   QString uid = item ? item->data(qMRMLSceneModel::UIDRole).toString() : QString();
   return uid == "preItem" || uid == "postItem";
+}
+
+//------------------------------------------------------------------------------
+QByteArray qMRMLSceneModelPrivate::draggedData(const QMimeData* mimeData) const
+{
+  Q_Q(const qMRMLSceneModel);
+  const QStringList mimeTypes = q->mimeTypes();
+  if (!mimeData || mimeTypes.empty())
+  {
+    return QByteArray();
+  }
+  return mimeData->data(mimeTypes[0]);
 }
 
 //------------------------------------------------------------------------------
@@ -675,6 +687,8 @@ bool qMRMLSceneModel::lazyUpdate() const
 QMimeData* qMRMLSceneModel::mimeData(const QModelIndexList& indexes) const
 {
   Q_D(const qMRMLSceneModel);
+  d->DraggedNodeIDs.clear();
+  d->DraggedData.clear();
   if (!indexes.size())
   {
     return nullptr;
@@ -687,23 +701,79 @@ QMimeData* qMRMLSceneModel::mimeData(const QModelIndexList& indexes) const
     {
       allColumnsIndexes << this->index(index.row(), column, parent);
     }
-    d->DraggedNodes << this->mrmlNodeFromIndex(index);
+    vtkMRMLNode* node = this->mrmlNodeFromIndex(index);
+    if (node && node->GetID() && !d->DraggedNodeIDs.contains(node->GetID()))
+    {
+      d->DraggedNodeIDs << node->GetID();
+    }
   }
   // Remove duplicates
   allColumnsIndexes = QSet<QModelIndex>(allColumnsIndexes.begin(), allColumnsIndexes.end()).values();
-  return this->QStandardItemModel::mimeData(allColumnsIndexes);
+  QMimeData* mimeData = this->QStandardItemModel::mimeData(allColumnsIndexes);
+  if (!mimeData)
+  {
+    d->DraggedNodeIDs.clear();
+    return nullptr;
+  }
+  d->DraggedData = d->draggedData(mimeData);
+  return mimeData;
 }
 
 //------------------------------------------------------------------------------
 bool qMRMLSceneModel::dropMimeData(const QMimeData* data, Qt::DropAction action, int row, int column, const QModelIndex& parent)
 {
+  Q_D(qMRMLSceneModel);
+  Q_UNUSED(row);
   Q_UNUSED(column);
+  // Only nodes that are dragged from this model can be dropped
+  if (action != Qt::MoveAction || d->DraggedNodeIDs.empty() || d->DraggedData.isEmpty() || d->draggedData(data) != d->DraggedData)
+  {
+    return false;
+  }
+  // Make sure that a previous drop is applied before this one
+  this->delayedItemChanged();
   // We want to do drag&drop only into the first item of a line (and not on a
   // random column.
-  bool res = this->Superclass::dropMimeData(data, action, row, 0, parent.sibling(parent.row(), 0));
-  // Do not clear d->DraggedNodes yet, as node modification events may come
-  // in before delayedItemChanged() is executed.
-  return res;
+  QStandardItem* newParentItem = this->itemFromIndex(parent.sibling(parent.row(), 0));
+  vtkMRMLNode* newParentNode = this->mrmlNodeFromItem(newParentItem);
+  if (!newParentItem || (!newParentNode && newParentItem != this->mrmlSceneItem()))
+  {
+    // Nodes can only be dropped into a node or into the scene
+    return false;
+  }
+
+  // The base class implementation is not called, because it would insert a copy of the dragged rows at the drop position
+  // and the view would remove the original rows only when the drag-and-drop operation is finished. The dragged nodes would
+  // be in the model twice for an unknown amount of time (on some platforms the drag-and-drop operation is finished long
+  // after the drop). Instead, the model is left unchanged, the nodes are reparented in the scene, and the model is
+  // updated from the scene as usual. The view still requests removal of the original rows when the
+  // drag-and-drop operation is finished, but removeRows ignores it.
+  //
+  // The nodes are reparented when the event loop is reached, and not immediately, because this method is called
+  // during the drag-and-drop operation and reparenting may perform long operations or show popups.
+  // The result does not depend on when this happens, because the model is not changed until then.
+  d->DroppedNodeIDs = d->DraggedNodeIDs;
+  d->DraggedNodeIDs.clear();
+  d->DraggedData.clear();
+  d->DropParentNodeID = (newParentNode && newParentNode->GetID()) ? QString(newParentNode->GetID()) : QString();
+  QMetaObject::invokeMethod(this, "delayedItemChanged", Qt::QueuedConnection);
+  return true;
+}
+
+//------------------------------------------------------------------------------
+bool qMRMLSceneModel::removeRows(int row, int count, const QModelIndex& parent)
+{
+  // Rows of nodes are only removed when the nodes are removed from the scene.
+  // Views call this method when a drag-and-drop operation is finished, to remove the dragged rows from their original
+  // position, but the dragged nodes are moved by dropMimeData.
+  for (int nodeRow = row; nodeRow < row + count; ++nodeRow)
+  {
+    if (this->mrmlNodeFromIndex(this->index(nodeRow, 0, parent)))
+    {
+      return false;
+    }
+  }
+  return this->QStandardItemModel::removeRows(row, count, parent);
 }
 
 //------------------------------------------------------------------------------
@@ -753,7 +823,7 @@ void qMRMLSceneModel::updateScene()
     // TBD: Because we don't call clear, I don't think restoring the column
     // count is necessary because it shouldn't be changed.
     const int oldColumnCount = this->columnCount();
-    this->removeRows(preSceneItemCount, this->rowCount() - preSceneItemCount - postSceneItemCount);
+    this->QStandardItemModel::removeRows(preSceneItemCount, this->rowCount() - preSceneItemCount - postSceneItemCount);
     this->setColumnCount(oldColumnCount);
     return;
   }
@@ -903,11 +973,8 @@ void qMRMLSceneModel::updateItemFromNode(QStandardItem* item, vtkMRMLNode* node,
   bool itemChanged = (d->PendingItemModified > 0);
   d->PendingItemModified = -1;
 
-  // Update parent, but only if the item is not being drag-and-dropped
-  // (drag-and-drop is performed using delayed update, therefore
-  // any node modifications, even those unrelated to changing the parent
-  // would override drag-and-drop result).
-  if (this->canBeAChild(node) && !d->DraggedNodes.contains(node))
+  // Update parent
+  if (this->canBeAChild(node))
   {
     QStandardItem* parentItem = item->parent();
     QStandardItem* newParentItem = this->itemFromNode(this->parentNode(node));
@@ -1052,15 +1119,9 @@ void qMRMLSceneModel::updateNodeFromItem(vtkMRMLNode* node, QStandardItem* item)
   int desiredNodeIndex = -1;
   if (this->parentNode(node) != parent)
   {
-    emit aboutToReparentByDragAndDrop(node, parent);
-    if (this->reparent(node, parent))
-    {
-      emit reparentedByDragAndDrop(node, parent);
-    }
-    else
-    {
-      this->updateItemFromNode(item, node, item->column());
-    }
+    // The parent of the node is not updated from the model, because rows of the model are only moved when the model
+    // is updated from the scene (drag-and-drop does not move rows in the model either, see dropMimeData).
+    // The row is moved to its parent when the item is updated from the node.
   }
   else if ((desiredNodeIndex = this->nodeIndex(node)) != item->row())
   {
@@ -1227,7 +1288,7 @@ void qMRMLSceneModel::onMRMLSceneNodeAboutToBeRemoved(vtkMRMLScene* scene, vtkMR
         d->Orphans.removeAll(orphans);
       }
     }
-    this->removeRow(indexes[0].row(), indexes[0].parent());
+    this->QStandardItemModel::removeRows(indexes[0].row(), 1, indexes[0].parent());
   }
 }
 
@@ -1399,18 +1460,6 @@ void qMRMLSceneModel::onItemChanged(QStandardItem* item)
     return;
   }
 
-  if (d->DraggedNodes.count())
-  {
-    if (item->column() == 0)
-    {
-      // this->metaObject()->invokeMethod(
-      //   this, "onItemChanged", Qt::QueuedConnection, Q_ARG(QStandardItem*, item));
-      d->DraggedItem = item;
-      QTimer::singleShot(200, this, SLOT(delayedItemChanged()));
-    }
-    return;
-  }
-
   // Only nodes can be changed, scene and extra items should be not editable
   vtkMRMLNode* mrmlNode = this->mrmlNodeFromItem(item);
   Q_ASSERT(mrmlNode);
@@ -1426,13 +1475,90 @@ void qMRMLSceneModel::onItemChanged(QStandardItem* item)
 void qMRMLSceneModel::delayedItemChanged()
 {
   Q_D(qMRMLSceneModel);
-  // Clear d->DraggedNodes before calling onItemChanged
-  // to make process item changes immediately (instead of
-  // triggering another delayed update)
-  d->DraggedNodes.clear();
 
-  this->onItemChanged(d->DraggedItem);
-  d->DraggedItem = nullptr;
+  // Get the dropped nodes and their new parent. The stored drop is cleared to make sure it is only applied once.
+  QStringList droppedNodeIDs;
+  droppedNodeIDs.swap(d->DroppedNodeIDs);
+  const QString newParentNodeID = d->DropParentNodeID;
+  if (droppedNodeIDs.empty() || !d->MRMLScene)
+  {
+    // No nodes have been dropped (or the drop has been applied already)
+    return;
+  }
+  vtkMRMLNode* newParentNode = nullptr;
+  if (!newParentNodeID.isEmpty())
+  {
+    newParentNode = d->MRMLScene->GetNodeByID(newParentNodeID.toUtf8().constData());
+    if (!newParentNode || !this->canBeAParent(newParentNode))
+    {
+      // The node that the nodes were dropped into has been removed since then or it cannot be a parent
+      return;
+    }
+  }
+
+  // Get the nodes to reparent
+  QList<vtkMRMLNode*> nodesToReparent;
+  for (const QString& droppedNodeID : droppedNodeIDs)
+  {
+    vtkMRMLNode* droppedNode = d->MRMLScene->GetNodeByID(droppedNodeID.toUtf8().constData());
+    if (!droppedNode || !this->canBeAChild(droppedNode))
+    {
+      // The node has been removed since it was dropped or it cannot have a parent
+      continue;
+    }
+    if (this->parentNode(droppedNode) == newParentNode)
+    {
+      // Dropped into its current parent (the order of nodes cannot be changed by drag-and-drop)
+      continue;
+    }
+    if (newParentNode && this->isParentNode(newParentNode, droppedNode))
+    {
+      // A node cannot be moved into itself or into its descendants
+      continue;
+    }
+    bool ancestorDropped = false;
+    for (const QString& otherDroppedNodeID : droppedNodeIDs)
+    {
+      vtkMRMLNode* otherDroppedNode = d->MRMLScene->GetNodeByID(otherDroppedNodeID.toUtf8().constData());
+      if (otherDroppedNode && otherDroppedNode != droppedNode && this->isParentNode(droppedNode, otherDroppedNode))
+      {
+        ancestorDropped = true;
+        break;
+      }
+    }
+    if (ancestorDropped)
+    {
+      // The node is moved with its ancestor, it remains the child of its current parent
+      continue;
+    }
+    nodesToReparent << droppedNode;
+  }
+
+  // Nodes are stored in smart pointers, because reparenting a node may remove other nodes from the scene
+  QList<vtkSmartPointer<vtkMRMLNode>> nodes;
+  for (vtkMRMLNode* node : nodesToReparent)
+  {
+    nodes << node;
+  }
+  vtkSmartPointer<vtkMRMLNode> newParent = newParentNode;
+  for (const vtkSmartPointer<vtkMRMLNode>& node : nodes)
+  {
+    if (!d->MRMLScene || !d->MRMLScene->IsNodePresent(node) || (newParent && !d->MRMLScene->IsNodePresent(newParent)))
+    {
+      continue;
+    }
+    emit aboutToReparentByDragAndDrop(node, newParent);
+    if (this->reparent(node, newParent))
+    {
+      // Update the model from the node here, because the model may not observe modifications of the node
+      // (see listenNodeModifiedEvent)
+      if (d->MRMLScene && d->MRMLScene->IsNodePresent(node))
+      {
+        this->updateNodeItems(node, QString(node->GetID()));
+      }
+      emit reparentedByDragAndDrop(node, newParent);
+    }
+  }
 }
 
 //------------------------------------------------------------------------------

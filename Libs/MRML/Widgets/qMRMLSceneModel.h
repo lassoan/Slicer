@@ -185,7 +185,20 @@ public:
   /// actions though.
   Qt::DropActions supportedDropActions() const override;
   QMimeData* mimeData(const QModelIndexList& indexes) const override;
+  /// Set the parent of the dragged nodes in the scene.
+  /// Unlike the base class implementation, it does not insert a copy of the dragged rows at the drop position.
+  /// The nodes are reparented in the scene (when the event loop is reached, because reparenting may perform long
+  /// operations or show popups) and then the model is updated from the scene.
+  /// Therefore, each node is always in the model only once, and nothing depends on when the view finishes the
+  /// drag-and-drop operation.
+  /// \sa removeRows(), reparent()
   bool dropMimeData(const QMimeData* data, Qt::DropAction action, int row, int column, const QModelIndex& parent) override;
+  /// Rows of nodes that are in the scene cannot be removed using this method (it returns false).
+  /// These rows are only removed when the nodes are removed from the scene.
+  /// Views call this method to remove the dragged rows from their original position when a drag-and-drop operation
+  /// with move action is finished (which may be long after the nodes are dropped), but dropMimeData already moves the nodes.
+  /// \sa dropMimeData()
+  bool removeRows(int row, int count, const QModelIndex& parent = QModelIndex()) override;
 
   /// Returns the parent node of the node, 0 otherwise (the parent is the scene).
   /// Must be reimplemented in derived classes. If reimplemented, you might
@@ -239,6 +252,7 @@ protected slots:
   /// associated with the node in order to keep being in sync.
   void onMRMLNodeIDChanged(vtkObject* node, void* callData);
   virtual void onItemChanged(QStandardItem* item);
+  /// Set the parent of the nodes that were dropped in the model (see dropMimeData) in the scene.
   virtual void delayedItemChanged();
 
   /// Recompute the number of columns in the model.

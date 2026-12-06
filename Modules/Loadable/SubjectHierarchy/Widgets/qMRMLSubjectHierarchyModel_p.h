@@ -36,7 +36,9 @@
 
 // Qt includes
 #include <QFlags>
+#include <QList>
 #include <QMap>
+#include <QUrl>
 
 // SubjectHierarchy includes
 #include "qSlicerSubjectHierarchyModuleWidgetsExport.h"
@@ -84,19 +86,8 @@ public:
   /// Get extra item identifier
   const QString extraItemIdentifier() { return QString("ExtraItem"); };
 
-  /// Information about a drag-and-drop operation of an item. It can be used to undo the drag-and-drop
-  /// by placing back the item into its original position.
-  struct ItemDragInfo
-  {
-    vtkIdType parentItemID{ 0 };
-    vtkIdType originalParentItemID{ 0 };
-    int originalIndexUnderParent{ -1 };
-    qSlicerSubjectHierarchyAbstractPlugin* plugin{ nullptr };
-    bool revert{ false };
-  };
-
-  // Undo drag-and-drop of each item that has 'revert' set to true and remove from the itemsDragInfo.
-  void completePendingDragAndDropReverts(QMap<vtkIdType, qMRMLSubjectHierarchyModelPrivate::ItemDragInfo>& itemsDragInfo);
+  /// Get URLs that are stored in the mime data for dragging the subject hierarchy items.
+  static QList<QUrl> urlsFromSubjectHierarchyItems(const QList<vtkIdType>& itemIDs);
 
   qSlicerSubjectHierarchyAbstractPlugin* pluginForReparenting(vtkIdType itemID, vtkIdType oldParentID, vtkIdType newParentID) const;
 
@@ -133,12 +124,14 @@ public:
   /// Terminology module logic. Needed to generate the terminology tooltip in the color column
   vtkSlicerTerminologiesModuleLogic* TerminologiesModuleLogic;
 
+  /// Items of the current drag-and-drop operation. Set in mimeData, when the drag-and-drop operation is started.
   mutable QList<vtkIdType> DraggedSubjectHierarchyItems;
-  bool DelayedItemChangedInvoked;
-  /// Indicates that the last drag-and-drop operation was finished with dropping inside the widget.
-  /// It is necessary to distinguish between internal and external drops, because internal drop
-  /// results in reparenting and there are additional steps necessary to handle that (e.g., restore item selection).
-  bool IsDroppedInside;
+  /// Items that were dropped in the model and have not been moved in the subject hierarchy yet (see dropMimeData).
+  /// The items will be the children of DropParentItem, inserted before DropBeforeItem
+  /// (if it is INVALID_ITEM_ID then they will be the last children).
+  QList<vtkIdType> DroppedSubjectHierarchyItems;
+  vtkIdType DropParentItem;
+  vtkIdType DropBeforeItem;
 
   // Keep a list of QStandardItem instead of subject hierarchy item because they are likely to be
   // unreachable when browsing the model
