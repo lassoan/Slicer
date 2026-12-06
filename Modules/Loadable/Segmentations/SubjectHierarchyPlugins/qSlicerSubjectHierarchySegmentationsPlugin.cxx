@@ -50,6 +50,9 @@
 #include <vtkCollection.h>
 #include <vtkNew.h>
 
+// STD includes
+#include <set>
+
 //-----------------------------------------------------------------------------
 class qSlicerSubjectHierarchySegmentationsPluginPrivate : public QObject
 {
@@ -1036,8 +1039,23 @@ void qSlicerSubjectHierarchySegmentationsPlugin::onSubjectHierarchyItemChildrenR
     }
   }
 
+  // The segment order can only be determined if all segments have a subject hierarchy item.
+  // If the list was incomplete (for example, because the segment ID is not set in a new item yet)
+  // then ReorderSegments would move the listed segments after all the other segments.
+  vtkSegmentation* segmentation = segmentationNode->GetSegmentation();
+  std::set<std::string> segmentIdsInSubjectHierarchy(segmentIds.begin(), segmentIds.end());
+  std::vector<std::string> allSegmentIds;
+  segmentation->GetSegmentIDs(allSegmentIds);
+  for (const std::string& segmentId : allSegmentIds)
+  {
+    if (segmentIdsInSubjectHierarchy.find(segmentId) == segmentIdsInSubjectHierarchy.end())
+    {
+      return;
+    }
+  }
+
   // Reorder segments in the segmentation node
-  segmentationNode->GetSegmentation()->ReorderSegments(segmentIds);
+  segmentation->ReorderSegments(segmentIds);
 }
 
 //---------------------------------------------------------------------------

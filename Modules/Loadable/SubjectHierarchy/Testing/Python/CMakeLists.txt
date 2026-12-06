@@ -2,6 +2,7 @@
 set(EXTENSION_TEST_PYTHON_SCRIPTS
   SubjectHierarchyFolderOpacityTest.py
   SubjectHierarchyFoldersTest1.py
+  SubjectHierarchyRepeatedItemsTest.py
   )
 
 set(EXTENSION_TEST_PYTHON_RESOURCES

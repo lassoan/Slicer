@@ -1618,6 +1618,8 @@ bool vtkMRMLSubjectHierarchyNode::vtkInternal::ResolveUnresolvedItems()
 
   // Mapping unresolved temporary IDs to new resolved IDs
   std::map<vtkIdType, vtkIdType> idMap;
+  // Resolved items of the data nodes
+  std::map<vtkMRMLNode*, vtkIdType> dataNodeItemIDs;
 
   // Resolve each item and add it to its proper place in the tree under the scene
   unsigned int numberOfUnresolvedItems = this->UnresolvedItems->Children.size(); // Safeguard for checking if an item is resolved in each iteration
@@ -1676,6 +1678,50 @@ bool vtkMRMLSubjectHierarchyNode::vtkInternal::ResolveUnresolvedItems()
         item->TemporaryDataNodeID = std::string();
       }
 
+      // Skip the item if it is repeated: an item with the same ID or for the same data node has been resolved already,
+      // or the parent has the same virtual branch item already (these items have no data node, they are identified by
+      // their name and attributes, such as the segment ID).
+      // Scenes saved by earlier versions could contain an item multiple times, and removing the extra item removed
+      // the data node or segment, too (see https://github.com/Slicer/Slicer/issues/9602).
+      // Only the first item is used. Children of a skipped item are added to the first item.
+      vtkIdType resolvedItemID = vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID;
+      std::map<vtkIdType, vtkIdType>::iterator resolvedIdIt = idMap.find(item->TemporaryID);
+      if (resolvedIdIt != idMap.end())
+      {
+        resolvedItemID = resolvedIdIt->second;
+      }
+      else if (dataNode)
+      {
+        std::map<vtkMRMLNode*, vtkIdType>::iterator dataNodeItemIdIt = dataNodeItemIDs.find(dataNode);
+        if (dataNodeItemIdIt != dataNodeItemIDs.end())
+        {
+          resolvedItemID = dataNodeItemIdIt->second;
+        }
+      }
+      else if (parentItem
+               && item->GetAttribute(vtkMRMLSubjectHierarchyConstants::GetSubjectHierarchyLevelAttributeName())
+                    == vtkMRMLSubjectHierarchyConstants::GetSubjectHierarchyVirtualBranchAttributeName())
+      {
+        for (vtkSubjectHierarchyItem::ChildVector::iterator childIt = parentItem->Children.begin(); childIt != parentItem->Children.end(); ++childIt)
+        {
+          vtkSubjectHierarchyItem* childItem = childIt->GetPointer();
+          if (!childItem->DataNode && childItem->Name == item->Name && childItem->OwnerPluginName == item->OwnerPluginName && childItem->Attributes == item->Attributes)
+          {
+            resolvedItemID = childItem->ID;
+            break;
+          }
+        }
+      }
+      if (resolvedItemID != vtkMRMLSubjectHierarchyNode::INVALID_ITEM_ID)
+      {
+        vtkWarningWithObjectMacro(this->External,
+                                  "ResolveUnresolvedItems: Subject hierarchy item " << item->TemporaryID << " (" << (dataNode ? dataNode->GetID() : item->Name.c_str())
+                                                                                    << ") is in the scene multiple times, only the first one is used");
+        idMap[item->TemporaryID] = resolvedItemID;
+        this->UnresolvedItems->Children.erase(itemIt);
+        break;
+      }
+
       // Add observer for item added event to allow item to be processed externally
       item->AddObserver(vtkMRMLSubjectHierarchyNode::SubjectHierarchyItemAddedEvent, this->External->ItemEventCallbackCommand);
 
@@ -1683,6 +1729,7 @@ bool vtkMRMLSubjectHierarchyNode::vtkInternal::ResolveUnresolvedItems()
       if (dataNode)
       {
         idMap[item->TemporaryID] = item->AddToTree(parentItem, dataNode);
+        dataNodeItemIDs[dataNode] = idMap[item->TemporaryID];
       }
       else
       {
@@ -3769,9 +3816,11 @@ bool vtkMRMLSubjectHierarchyNode::ReorderItemChildren(vtkIdType parentItemID, vt
     return false;
   }
 
-  // Reparent child items
-  std::set<vtkSubjectHierarchyItem*> modifiedParentItems;
-  for (int childIDIndex = 0; childIDIndex < childIDs->GetNumberOfIds(); ++childIDIndex)
+  // Get the list of child items in the requested order.
+  // An item listed multiple times is only used once, otherwise it would be added as a child multiple times.
+  std::vector<vtkSubjectHierarchyItem*> requestedChildItems;
+  std::set<vtkSubjectHierarchyItem*> requestedChildItemsSet;
+  for (int childIDIndex = 0; childIDIndex < (childIDs ? childIDs->GetNumberOfIds() : 0); ++childIDIndex)
   {
     vtkIdType childID = childIDs->GetId(childIDIndex);
     vtkSubjectHierarchyItem* childItem = this->Internal->SceneItem->FindChildByID(childID);
@@ -3780,6 +3829,33 @@ bool vtkMRMLSubjectHierarchyNode::ReorderItemChildren(vtkIdType parentItemID, vt
       vtkErrorMacro("ReorderItemChildren: Failed to find non-scene subject hierarchy item by ID " << childID);
       continue;
     }
+    // The parent item and its ancestors cannot be children of the parent item, it would create a cycle in the hierarchy
+    bool isAncestorOfParentItem = false;
+    for (vtkSubjectHierarchyItem* ancestorItem = parentItem; ancestorItem; ancestorItem = ancestorItem->Parent)
+    {
+      if (ancestorItem == childItem)
+      {
+        isAncestorOfParentItem = true;
+        break;
+      }
+    }
+    if (isAncestorOfParentItem)
+    {
+      vtkErrorMacro("ReorderItemChildren: Subject hierarchy item " << childID << " cannot be a child of item " << parentItemID << " because it is the same item or its ancestor");
+      continue;
+    }
+    if (!requestedChildItemsSet.insert(childItem).second)
+    {
+      vtkWarningMacro("ReorderItemChildren: Subject hierarchy item " << childID << " is listed multiple times, only the first occurrence is used");
+      continue;
+    }
+    requestedChildItems.push_back(childItem);
+  }
+
+  // Reparent child items
+  std::set<vtkSubjectHierarchyItem*> modifiedParentItems;
+  for (vtkSubjectHierarchyItem* childItem : requestedChildItems)
+  {
     vtkSubjectHierarchyItem* formerParentItem = childItem->Parent;
     if (formerParentItem == parentItem)
     {
@@ -3817,16 +3893,17 @@ bool vtkMRMLSubjectHierarchyNode::ReorderItemChildren(vtkIdType parentItemID, vt
 
   // Reorder child items
   vtkSubjectHierarchyItem::ChildVector reorderedChildren;
-  for (int childIDIndex = 0; childIDIndex < childIDs->GetNumberOfIds(); ++childIDIndex)
+  for (vtkSubjectHierarchyItem* childItem : requestedChildItems)
   {
-    vtkIdType childID = childIDs->GetId(childIDIndex);
-    vtkSubjectHierarchyItem* childItem = this->Internal->SceneItem->FindChildByID(childID);
-    if (!childItem)
-    {
-      vtkErrorMacro("ReorderItemChildren: Failed to find non-scene subject hierarchy item by ID " << childID);
-      continue;
-    }
     reorderedChildren.push_back(childItem);
+  }
+  // Current children that are not listed in childIDs are moved to the end
+  for (const vtkSmartPointer<vtkSubjectHierarchyItem>& childItem : parentItem->Children)
+  {
+    if (requestedChildItemsSet.find(childItem.GetPointer()) == requestedChildItemsSet.end())
+    {
+      reorderedChildren.push_back(childItem);
+    }
   }
 
   // Compare parentItem->Children to reorderedChildren

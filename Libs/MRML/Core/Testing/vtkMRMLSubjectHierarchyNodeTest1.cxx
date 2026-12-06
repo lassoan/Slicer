@@ -19,6 +19,13 @@
 #include "vtkMRMLScene.h"
 #include "vtkMRMLSubjectHierarchyNode.h"
 
+// VTK includes
+#include <vtkIdList.h>
+
+// STD includes
+#include <algorithm>
+#include <vector>
+
 int vtkMRMLSubjectHierarchyNodeTest1(int, char*[])
 {
   // Add a scene with 3 text nodes
@@ -114,6 +121,82 @@ int vtkMRMLSubjectHierarchyNodeTest1(int, char*[])
   CHECK_BOOL(std::find(atts.begin(), atts.end(), "asd") != atts.end(), true);
   CHECK_BOOL(std::find(atts.begin(), atts.end(), "zxcv") != atts.end(), true);
   CHECK_BOOL(std::find(atts.begin(), atts.end(), "qwer") != atts.end(), true);
+
+  // Test reordering children
+  /////////////////////////
+
+  vtkIdType parentId = shNode->CreateFolderItem(shNode->GetSceneItemID(), "parent");
+  vtkIdType childA = shNode->CreateFolderItem(parentId, "A");
+  vtkIdType childB = shNode->CreateFolderItem(parentId, "B");
+  vtkIdType childC = shNode->CreateFolderItem(parentId, "C");
+  vtkIdType childD = shNode->CreateFolderItem(parentId, "D");
+  std::vector<vtkIdType> children;
+
+  // Item listed multiple times must be added only once (at its first position)
+  vtkNew<vtkIdList> reorderedIds;
+  for (vtkIdType id : { childB, childA, childC, childD, childB })
+  {
+    reorderedIds->InsertNextId(id);
+  }
+  TESTING_OUTPUT_ASSERT_WARNINGS_BEGIN();
+  CHECK_BOOL(shNode->ReorderItemChildren(parentId, reorderedIds), true);
+  TESTING_OUTPUT_ASSERT_WARNINGS_END();
+  shNode->GetItemChildren(parentId, children);
+  CHECK_BOOL(children == std::vector<vtkIdType>({ childB, childA, childC, childD }), true);
+
+  // Children that are not listed are moved to the end
+  reorderedIds->Reset();
+  for (vtkIdType id : { childD, childC })
+  {
+    reorderedIds->InsertNextId(id);
+  }
+  CHECK_BOOL(shNode->ReorderItemChildren(parentId, reorderedIds), true);
+  shNode->GetItemChildren(parentId, children);
+  CHECK_BOOL(children == std::vector<vtkIdType>({ childD, childC, childB, childA }), true);
+
+  // Item moved from another parent, listed multiple times
+  vtkIdType otherParentId = shNode->CreateFolderItem(shNode->GetSceneItemID(), "otherParent");
+  vtkIdType childE = shNode->CreateFolderItem(otherParentId, "E");
+  reorderedIds->Reset();
+  for (vtkIdType id : { childA, childE, childB, childE, childC, childD })
+  {
+    reorderedIds->InsertNextId(id);
+  }
+  TESTING_OUTPUT_ASSERT_WARNINGS_BEGIN();
+  CHECK_BOOL(shNode->ReorderItemChildren(parentId, reorderedIds), true);
+  TESTING_OUTPUT_ASSERT_WARNINGS_END();
+  shNode->GetItemChildren(parentId, children);
+  CHECK_BOOL(children == std::vector<vtkIdType>({ childA, childE, childB, childC, childD }), true);
+  CHECK_INT(shNode->GetItemParent(childE), parentId);
+  shNode->GetItemChildren(otherParentId, children);
+  CHECK_INT(children.size(), 0);
+
+  // Removing an item removes it from the parent
+  shNode->RemoveItem(childE);
+  shNode->GetItemChildren(parentId, children);
+  CHECK_BOOL(children == std::vector<vtkIdType>({ childA, childB, childC, childD }), true);
+
+  // An item cannot be the child of itself or of its descendants (it would create a cycle in the hierarchy).
+  // These items are skipped, the other items are reordered.
+  vtkIdType grandchildF = shNode->CreateFolderItem(childA, "F");
+  reorderedIds->Reset();
+  for (vtkIdType id : { parentId, childB, childA, grandchildF })
+  {
+    reorderedIds->InsertNextId(id);
+  }
+  TESTING_OUTPUT_ASSERT_ERRORS_BEGIN();
+  CHECK_BOOL(shNode->ReorderItemChildren(childA, reorderedIds), true);
+  TESTING_OUTPUT_ASSERT_ERRORS(2);
+  TESTING_OUTPUT_ASSERT_ERRORS_END();
+  shNode->GetItemChildren(childA, children);
+  CHECK_BOOL(children == std::vector<vtkIdType>({ childB, grandchildF }), true);
+  shNode->GetItemChildren(parentId, children);
+  CHECK_BOOL(children == std::vector<vtkIdType>({ childA, childC, childD }), true);
+  CHECK_INT(shNode->GetItemParent(parentId), shNode->GetSceneItemID());
+  CHECK_INT(shNode->GetItemParent(childA), parentId);
+  CHECK_INT(shNode->GetItemParent(childB), childA);
+  shNode->GetItemChildren(shNode->GetSceneItemID(), children, true);
+  CHECK_BOOL(std::find(children.begin(), children.end(), grandchildF) != children.end(), true);
 
   return EXIT_SUCCESS;
 }

@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <set>
 #include <sstream>
 
 // GDCM includes
@@ -648,7 +649,13 @@ bool vtkSegmentation::AddSegment(vtkSegment* segment, std::string segmentId /*="
     key = this->GenerateUniqueSegmentID();
   }
   this->Segments[key] = segment;
-  if (insertBeforeSegmentId.empty())
+  if (std::find(this->SegmentIds.begin(), this->SegmentIds.end(), key) != this->SegmentIds.end())
+  {
+    // The segment replaces the segment that had this ID. The ID must not be added to the list again,
+    // because then the segment would be listed multiple times.
+    vtkWarningMacro("AddSegment: Segment ID '" << key << "' is already used in the segmentation, the segment that had this ID is replaced");
+  }
+  else if (insertBeforeSegmentId.empty())
   {
     this->SegmentIds.push_back(key);
   }
@@ -912,62 +919,52 @@ bool vtkSegmentation::SetSegmentIndex(const std::string& segmentId, unsigned int
 //---------------------------------------------------------------------------
 void vtkSegmentation::ReorderSegments(std::vector<std::string> segmentIdsToMove, std::string insertBeforeSegmentId /* ="" */)
 {
-  if (segmentIdsToMove.empty())
+  // Keep only existing segments and only the first occurrence of each segment ID.
+  // A segment ID listed multiple times would otherwise be added to the segment list multiple times.
+  std::vector<std::string> uniqueSegmentIdsToMove;
+  std::set<std::string> addedSegmentIds;
+  for (const std::string& segmentId : segmentIdsToMove)
   {
-    return;
-  }
-
-  if (insertBeforeSegmentId.empty())
-  {
-    // This may be a full update. If the requested segments are the same then no change is needed.
-    if (std::equal(segmentIdsToMove.begin(), segmentIdsToMove.end(), this->SegmentIds.begin()))
-    {
-      return;
-    }
-  }
-
-  // Remove all segmentIdsToMove from the segment ID list
-  for (std::deque<std::string>::iterator segmentIdIt = this->SegmentIds.begin(); segmentIdIt != this->SegmentIds.end();
-       /* increment handled manually */)
-  {
-    std::vector<std::string>::iterator foundSegmentIdToMove = std::find(segmentIdsToMove.begin(), segmentIdsToMove.end(), *segmentIdIt);
-    if (foundSegmentIdToMove != segmentIdsToMove.end())
-    {
-      // this segment gets a new position, so remove it from current position
-      std::deque<std::string>::iterator segmentIdItToRemove = segmentIdIt;
-      segmentIdIt = this->SegmentIds.erase(segmentIdItToRemove); // returns next valid iterator (or end)
-    }
-    else
-    {
-      ++segmentIdIt;
-    }
-  }
-
-  // Find insert position
-  std::deque<std::string>::iterator insertPosition = this->SegmentIds.end();
-  if (!insertBeforeSegmentId.empty())
-  {
-    insertPosition = std::find(this->SegmentIds.begin(), this->SegmentIds.end(), insertBeforeSegmentId);
-  }
-  bool pushBack = (insertPosition == this->SegmentIds.end());
-
-  // Add segments at the insert position
-  for (std::vector<std::string>::const_iterator segmentIdsToMoveIt = segmentIdsToMove.begin(); segmentIdsToMoveIt != segmentIdsToMove.end(); ++segmentIdsToMoveIt)
-  {
-    if (this->Segments.find(*segmentIdsToMoveIt) == this->Segments.end())
+    if (this->Segments.find(segmentId) == this->Segments.end())
     {
       // segment not found, ignore it
       continue;
     }
-    if (pushBack)
+    if (!addedSegmentIds.insert(segmentId).second)
     {
-      this->SegmentIds.push_back(*segmentIdsToMoveIt);
+      // segment ID is already listed, ignore the repeated occurrence
+      continue;
     }
-    else
+    uniqueSegmentIdsToMove.push_back(segmentId);
+  }
+  if (uniqueSegmentIdsToMove.empty())
+  {
+    return;
+  }
+
+  // Get the new segment ID list: all segments that are not moved, in their current order...
+  std::deque<std::string> newSegmentIds;
+  for (const std::string& segmentId : this->SegmentIds)
+  {
+    if (addedSegmentIds.find(segmentId) == addedSegmentIds.end())
     {
-      this->SegmentIds.insert(insertPosition, *segmentIdsToMoveIt);
+      newSegmentIds.push_back(segmentId);
     }
   }
+  // ...and the moved segments inserted before the specified segment (or at the end).
+  std::deque<std::string>::iterator insertPosition = newSegmentIds.end();
+  if (!insertBeforeSegmentId.empty())
+  {
+    insertPosition = std::find(newSegmentIds.begin(), newSegmentIds.end(), insertBeforeSegmentId);
+  }
+  newSegmentIds.insert(insertPosition, uniqueSegmentIdsToMove.begin(), uniqueSegmentIdsToMove.end());
+
+  if (newSegmentIds == this->SegmentIds)
+  {
+    // no change
+    return;
+  }
+  this->SegmentIds = newSegmentIds;
   this->Modified();
   this->InvokeEvent(vtkSegmentation::SegmentsOrderModified);
 }

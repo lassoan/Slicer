@@ -541,6 +541,39 @@ class SegmentationsModuleTest1(unittest.TestCase):
         qt.QApplication.processEvents()
         self.assertEqual(tumorSegment.GetName(), "Tumor")
 
+        # Reorder segments
+        segmentation = self.inputSegmentationNode.GetSegmentation()
+        segmentIdAttributeName = slicer.vtkMRMLSegmentationNode.GetSegmentIDAttributeName()
+
+        def segmentIds():
+            return [segmentation.GetNthSegmentID(segmentIndex) for segmentIndex in range(segmentation.GetNumberOfSegments())]
+
+        def reorderSegmentItems(itemIDs):
+            itemIdList = vtk.vtkIdList()
+            for itemID in itemIDs:
+                itemIdList.InsertNextId(itemID)
+            shNode.ReorderItemChildren(segmentationShItemID, itemIdList)
+
+        segmentItemIDs = vtk.vtkIdList()
+        shNode.GetItemChildren(segmentationShItemID, segmentItemIDs)
+        firstItemID, secondItemID, thirdItemID = (segmentItemIDs.GetId(itemIndex) for itemIndex in range(3))
+        firstSegmentId, secondSegmentId, thirdSegmentId = segmentIds()
+        self.assertEqual(shNode.GetItemAttribute(thirdItemID, segmentIdAttributeName), thirdSegmentId)
+
+        # Segments follow the order of the subject hierarchy items
+        reorderSegmentItems([thirdItemID, firstItemID, secondItemID])
+        self.assertEqual(segmentIds(), [thirdSegmentId, firstSegmentId, secondSegmentId])
+        reorderSegmentItems([firstItemID, secondItemID, thirdItemID])
+        self.assertEqual(segmentIds(), [firstSegmentId, secondSegmentId, thirdSegmentId])
+
+        # Segments are not reordered if the segment ID is not known for all the subject hierarchy items
+        shNode.RemoveItemAttribute(thirdItemID, segmentIdAttributeName)
+        reorderSegmentItems([firstItemID, thirdItemID, secondItemID])
+        self.assertEqual(segmentIds(), [firstSegmentId, secondSegmentId, thirdSegmentId])
+        shNode.SetItemAttribute(thirdItemID, segmentIdAttributeName, thirdSegmentId)
+        reorderSegmentItems([firstItemID, secondItemID, thirdItemID])
+        self.assertEqual(segmentIds(), [firstSegmentId, secondSegmentId, thirdSegmentId])
+
         # Remove segment
         self.inputSegmentationNode.GetSegmentation().RemoveSegment(bodySegment)
         qt.QApplication.processEvents()

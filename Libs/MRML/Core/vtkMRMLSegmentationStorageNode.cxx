@@ -524,6 +524,14 @@ int vtkMRMLSegmentationStorageNode::ReadBinaryLabelmapRepresentation4DSpatial(vt
     currentSegment->AddRepresentation(vtkSegmentationConverter::GetSegmentationBinaryLabelmapRepresentationName(), currentBinaryLabelmap);
 
     // Add segment to segmentation
+    if (segmentation->GetSegment(currentSegmentID))
+    {
+      // Files saved by earlier versions could contain a segment multiple times (see https://github.com/Slicer/Slicer/issues/9602)
+      vtkWarningToMessageCollectionMacro(this->GetUserMessages(),
+                                         "vtkMRMLSegmentationStorageNode::ReadBinaryLabelmapRepresentation4DSpatial",
+                                         "Segment ID '" << currentSegmentID << "' is in the file multiple times, only the first segment is used");
+      continue;
+    }
     segmentation->AddSegment(currentSegment, currentSegmentID);
   }
 
@@ -1003,6 +1011,14 @@ int vtkMRMLSegmentationStorageNode::ReadBinaryLabelmapRepresentation(vtkMRMLSegm
       currentSegmentID = segmentation->GenerateUniqueSegmentID(segmentName);
       currentSegment->SetName(currentSegmentID.c_str());
     }
+    if (segmentation->GetSegment(currentSegmentID))
+    {
+      // Files saved by earlier versions could contain a segment multiple times (see https://github.com/Slicer/Slicer/issues/9602)
+      vtkWarningToMessageCollectionMacro(this->GetUserMessages(),
+                                         "vtkMRMLSegmentationStorageNode::ReadBinaryLabelmapRepresentation",
+                                         "Segment ID '" << currentSegmentID << "' is in the file multiple times, only the first segment is used");
+      continue;
+    }
     segmentation->AddSegment(currentSegment, currentSegmentID);
   }
 
@@ -1238,6 +1254,14 @@ int vtkMRMLSegmentationStorageNode::ReadPolyDataRepresentation(vtkMRMLSegmentati
     }
 
     // Add segment to segmentation
+    if (segmentation->GetSegment(currentSegmentID))
+    {
+      // Files saved by earlier versions could contain a segment multiple times (see https://github.com/Slicer/Slicer/issues/9602)
+      vtkWarningToMessageCollectionMacro(this->GetUserMessages(),
+                                         "vtkMRMLSegmentationStorageNode::ReadPolyDataRepresentation",
+                                         "Segment ID '" << currentSegmentID << "' is in the file multiple times, only the first segment is used");
+      continue;
+    }
     segmentation->AddSegment(currentSegment, currentSegmentID);
   }
 
