@@ -18,9 +18,16 @@ xcode-select --install
   - For packaging and redistributing Slicer: build Qt using [qt-easy-build](https://github.com/jcfr/qt-easy-build#readme)
 - Qt 6:
   - For building Slicer: download and execute [qt-online-installer-mac-x64-online.dmg](https://download.qt.io/official_releases/online_installers/qt-online-installer-mac-x64-online.dmg), install the desired Qt kit, and select Qt WebEngine in the `Extensions` category.
-  - Starting with Qt 6.12, Qt WebEngine has a [separate release cadence](https://www.qt.io/blog/new-release-cadence-for-qt-webengine-and-qt-pdf). The Maintenance Tool may install the WebEngine extension under the initial patch release of the corresponding Qt minor version. To use Qt 6.12.1 with WebEngine installed under Qt 6.12.0, set `Qt6_DIR` to the Qt 6.12.1 kit and add the Qt 6.12.0 `lib/cmake` directory with `QT_ADDITIONAL_PACKAGES_PREFIX_PATH`, as shown below.
+  - Starting with Qt 6.12, Qt WebEngine has a [separate release cadence](https://www.qt.io/blog/new-release-cadence-for-qt-webengine-and-qt-pdf) and is listed with its own version number (for example, `Qt WebEngine 6.140.0`) in the `Extensions` category. Install the WebEngine extension built for the same Qt version as the Qt kit (for example, WebEngine for Qt 6.12.1), so that WebEngine is installed in the Qt kit's directory.
+  - Do not combine a Qt kit with WebEngine from another Qt patch release (for example, Qt 6.12.1 with WebEngine from the Qt 6.12.0 kit, using `QT_ADDITIONAL_PACKAGES_PREFIX_PATH`). The build succeeds, but Slicer then loads all Qt frameworks from the other kit at runtime and fails to start with errors such as `dyld: Symbol not found: __ZN5QMenu11resizeEventEP12QResizeEvent`.
+  - The Qt 6.12 binaries require macOS 14.4 or newer, so the packaged application will not start on older macOS versions.
   - For packaging and redistributing Slicer: build Qt using [Build-qt6.sh](https://github.com/Slicer/Slicer/blob/macos-arm64-building/Utilities/Scripts/Build-qt6.sh)
     - For Qt 6.12 and newer, the script builds WebEngine separately against the installed Qt. It defaults to WebEngine 6.140.0; set the `QTWEBENGINE_VERSION` environment variable to use another source release, and check its release notes for compatibility with the selected Qt version.
+  - **Do not use Qt from Homebrew** (`brew install qt` or `brew install qt@6`):
+    - Slicer cannot be packaged with it: Homebrew installs each Qt module in a separate prefix and links them into `/opt/homebrew`, which the packaging scripts cannot embed into the application bundle.
+    - If Homebrew Qt is already installed, uninstall it (`brew uninstall qt`) or make sure that `Qt6_DIR` points to the Qt kit from the Qt installer.
+  - With Qt 6.12 and newer, also install the `Qt Task Tree` module (listed as `Qt Task Tree (TP)` and not selected by default): a plugin in the Qt Qml CMake package depends on it, so CMake configuration fails with `Qt6TaskTree` not found without it.
+- On Apple silicon (arm64): Slicer downloads the CTK application launcher, which is only available for x86_64 on macOS. Without Rosetta 2 the launcher cannot start, and the build fails with error -86 (`Bad CPU type in executable`) when the launcher (for example, `PythonSlicer`) is first used. Either install Rosetta 2 (`softwareupdate --install-rosetta --agree-to-license`), or download an arm64 build of the launcher (for example, `CTKAppLauncher-0.1.35-macosx-arm64` from [lassoan/AppLauncher releases](https://github.com/lassoan/AppLauncher/releases), until [commontk/AppLauncher#209](https://github.com/commontk/AppLauncher/pull/209) is integrated) and add `-DCTKAppLauncher_DIR:PATH=/path/to/CTKAppLauncher-0.1.35-macosx-arm64` to the CMake configuration command.
 - Setting `CMAKE_OSX_DEPLOYMENT_TARGET` CMake variable specifies the minimum macOS version a generated installer may target. So it should be equal to or less than the version of SDK you are building on. Note that the SDK version is set using `CMAKE_OSX_SYSROOT` CMake variable automatically initialized during CMake configuration.
 
 ## Checkout Slicer source files
@@ -61,11 +68,10 @@ cmake \
   /path/to/source/code/of/Slicer
 ```
 
-For Qt 6.12.1 with the WebEngine extension installed under Qt 6.12.0, replace the `Qt5_DIR` option with:
+For Qt 6, replace the `Qt5_DIR` option with:
 
 ```console
--DQt6_DIR:PATH=/path/to/Qt/6.12.1/macos/lib/cmake/Qt6 \
--DQT_ADDITIONAL_PACKAGES_PREFIX_PATH:PATH=/path/to/Qt/6.12.0/macos/lib/cmake
+-DQt6_DIR:PATH=/path/to/Qt/6.12.1/macos/lib/cmake/Qt6
 ```
 
 - If `using Qt from the system`, do not forget to add the following CMake variable to your configuration command line: `-DSlicer_USE_SYSTEM_QT:BOOL=ON`
@@ -212,53 +218,44 @@ Issues are being tracked here: https://github.com/Slicer/Slicer/issues/6811
 
 ### Example config:
 ```
-frolick@IsabelMacBook % sw_vers
+% sw_vers
 ProductName:		macOS
-ProductVersion:		15.7.3
-BuildVersion:		24G419
+ProductVersion:		27.2.1
+BuildVersion:		26B131
 
-frolick@IsabelMacBook % qmake --version
+% ~/Qt/6.12.1/macos/bin/qmake --version
 QMake version 3.1
-Using Qt version 6.10.1 in /opt/homebrew/lib
+Using Qt version 6.12.1 in /Users/username/Qt/6.12.1/macos/lib
 
-frolick@IsabelMacBook % cmake --version
-cmake version 3.31.5
+% cmake --version
+cmake version 4.5.1
 
 CMake suite maintained and supported by Kitware (kitware.com/cmake).
 
-frolick@IsabelMacBook % system_profiler SPHardwareDataType
+% system_profiler SPHardwareDataType
 
 Hardware:
     Hardware Overview:
-      Model Name: MacBook Pro
-      Model Identifier: Mac15,6
-      Chip: Apple M3 Pro
-      Total Number of Cores: 11 (5 performance and 6 efficiency)
-      Memory: 36 GB
+      Model Name: Mac mini
+      Model Identifier: Mac18,5
+      Chip: Apple M6
+      Total Number of Cores: 12 (2 Super, 4 Performance, and 6 Efficiency)
+      Memory: 16 GB
 ```
 
 ##### Prerequisites
 
 ###### Install Qt6
 
+Install Qt6 using the [Qt online installer](https://download.qt.io/official_releases/online_installers/qt-online-installer-mac-x64-online.dmg) as described in the [Prerequisites](#prerequisites) section (select the `Qt 5 Compatibility Module`, `Qt Multimedia`, `Qt Positioning`, `Qt State Machine`, `Qt WebChannel` and `Qt WebEngine` components, and with Qt 6.12 and newer also `Qt Task Tree`). The Qt kits for macOS are universal binaries, so they can be used on arm64.
+
+Do not install Qt using Homebrew, because Slicer cannot be packaged with Homebrew Qt.
+
+Install Rosetta 2 or use an arm64 build of the CTK application launcher, as described in [Prerequisites](#prerequisites).
+
 Verify Qt6 Install
 ```
-qmake --version
-```
-
-1. If not installed, Install Qt6 (via Homebrew)
-```
-brew install qt@6
-
-#Add Qt6 to shell environment
-echo 'export PATH="/opt/homebrew/opt/qt@6/bin:$PATH"' >> ~/.zshrc
-echo 'export CMAKE_PREFIX_PATH="/opt/homebrew/opt/qt@6:$CMAKE_PREFIX_PATH"' >> ~/.zshrc
-
-#Reload shell
-source ~/.zshrc
-
-#Verify Qt6 installation
-qmake --version
+~/Qt/6.12.1/macos/bin/qmake --version # CHANGEME: Qt install location and version
 ```
 
 ###### Install Xcode Command Line Tools
@@ -333,7 +330,7 @@ cd "$SLICER_SUPERBUILD_DIR"
 # Configure with CMake
 cmake \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \ #CHANGE ME: OSX architecture (uname -m)
-  -DSlicer_REQUIRED_QT_VERSION="6.10" \ # CHANGEME: Qt version (qmake --version)
+  -DQt6_DIR:PATH="$HOME/Qt/6.12.1/macos/lib/cmake/Qt6" \ # CHANGEME: Qt install location and version
   -DCMAKE_BUILD_TYPE:STRING=Debug \
   -DSlicer_USE_SimpleITK:BOOL=OFF \
   -DSlicer_BUILD_I18N_SUPPORT:BOOL=OFF \
