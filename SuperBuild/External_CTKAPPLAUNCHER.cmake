@@ -24,13 +24,30 @@ if(Slicer_USE_CTKAPPLAUNCHER)
   if(NOT DEFINED CTKAppLauncher_DIR)
 
     SlicerMacroGetOperatingSystemArchitectureBitness(VAR_PREFIX CTKAPPLAUNCHER)
-    set(launcher_version "0.1.35")
-    set(sha256_win-amd64 "6a1f0b6a2ddfe515061e43471c01e3d1373d3e764a64688c9307d81d214a241b")
-    set(sha256_win-arm64 "c5c16f6efd26a00b061aca6a2c1798f30bde1d102a68b8bb4e928f62c0f87acf")
-    set(sha256_linux-amd64 "0b97f807fa7d5eb29354d1903cf1e24493e77e01db2ff3e739ec43d3059fe41b")
-    set(sha256_linux-arm64 "1b0fbe7705a08dbb2f2985e865bbdc7a54e22a6e2fd6525e5e422e1bd43bf106")
-    set(sha256_macosx-amd64 "529f9dacb1161c470004c76e538f1d1fcd498450fbf52a21df16ecf775f9bb11")
-    set(sha256_macosx-arm64 "d03531e65d978588817fc45553d053f3019b4cc9b3900612a99ec44ebcbc9f85")
+    if(Slicer_REQUIRED_QT_VERSION VERSION_GREATER_EQUAL "6")
+      # The launcher is built against static Qt 6 and is released for amd64 and arm64
+      # on all platforms.
+      set(launcher_version "0.1.35")
+      set(sha256_win-amd64 "6a1f0b6a2ddfe515061e43471c01e3d1373d3e764a64688c9307d81d214a241b")
+      set(sha256_win-arm64 "c5c16f6efd26a00b061aca6a2c1798f30bde1d102a68b8bb4e928f62c0f87acf")
+      set(sha256_linux-amd64 "0b97f807fa7d5eb29354d1903cf1e24493e77e01db2ff3e739ec43d3059fe41b")
+      set(sha256_linux-arm64 "1b0fbe7705a08dbb2f2985e865bbdc7a54e22a6e2fd6525e5e422e1bd43bf106")
+      set(sha256_macosx-amd64 "529f9dacb1161c470004c76e538f1d1fcd498450fbf52a21df16ecf775f9bb11")
+      set(sha256_macosx-arm64 "d03531e65d978588817fc45553d053f3019b4cc9b3900612a99ec44ebcbc9f85")
+    else()
+      # Keep using the launcher that is built against static Qt 5 when the application is
+      # built against Qt 5, so that the launcher does not raise the system requirements of
+      # the application (the Qt 6 launcher requires macOS 14.4 or later).
+      # This launcher is only released for amd64, except on Windows, where it is an i386
+      # binary. Building against Qt 5 is not supported on arm64.
+      set(launcher_version "0.1.34")
+      if("${CTKAPPLAUNCHER_OS}" STREQUAL "win" AND "${CTKAPPLAUNCHER_ARCHITECTURE}" STREQUAL "amd64")
+        set(CTKAPPLAUNCHER_ARCHITECTURE "i386")
+      endif()
+      set(sha256_win-i386 "8b91093a18476749b5687dc433909d61916a9983e832be3fb0a43d494b208924")
+      set(sha256_linux-amd64 "e39f82151be485e2e097a254077c4f3b7c962765c0e1564cbc09360355f87b76")
+      set(sha256_macosx-amd64 "9d2f08fd68071562b17a2bfc18b6510a2a19596c593bf19deda1a9f1d3038ad0")
+    endif()
     set(sha256 "${sha256_${CTKAPPLAUNCHER_OS}-${CTKAPPLAUNCHER_ARCHITECTURE}}")
     if(NOT sha256)
       message(FATAL_ERROR "CTKAppLauncher ${launcher_version} is not available for ${CTKAPPLAUNCHER_OS}-${CTKAPPLAUNCHER_ARCHITECTURE}")
