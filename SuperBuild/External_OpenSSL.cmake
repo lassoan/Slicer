@@ -167,7 +167,7 @@ the ${_openssl_arch} architecture. Set Slicer_USE_PREBUILT_${proj} to OFF to bui
     # On Windows, OpenSSL requires a native Windows Perl (the MSYS Perl distributed
     # with Git for Windows is not supported). If no Perl is specified then a
     # portable Strawberry Perl is downloaded.
-    set(_perl_dependencies)
+    set(_tool_dependencies)
     if(WIN32)
       set(OpenSSL_PERL_EXECUTABLE "" CACHE FILEPATH "Native Windows Perl executable used for configuring OpenSSL (Strawberry Perl is downloaded if not set)")
       mark_as_advanced(OpenSSL_PERL_EXECUTABLE)
@@ -185,7 +185,7 @@ the ${_openssl_arch} architecture. Set Slicer_USE_PREBUILT_${proj} to OFF to bui
           INSTALL_COMMAND ""
           )
         set(_perl_executable ${_perl_dir}/perl/bin/perl.exe)
-        set(_perl_dependencies ${proj}-perl)
+        set(_tool_dependencies ${proj}-perl)
       endif()
     else()
       find_program(OpenSSL_PERL_EXECUTABLE perl)
@@ -211,9 +211,59 @@ the ${_openssl_arch} architecture. Set Slicer_USE_PREBUILT_${proj} to OFF to bui
       else()
         set(_openssl_target VC-WIN32)
       endif()
-      # Assembly sources would require NASM on x64 and x86
-      list(APPEND _openssl_options no-asm)
       set(_make_command nmake)
+
+      # OpenSSL's assembly code makes cryptographic operations much faster (it uses
+      # the AES and SHA instructions of the CPU). On x64 and x86 it requires NASM,
+      # which is downloaded if no NASM is specified. On arm64, OpenSSL only has
+      # assembly code in its VC-WIN64-CLANGASM-ARM target, which compiles with MSVC
+      # and assembles with clang-cl (from the "C++ Clang Compiler for Windows"
+      # component of Visual Studio, or from LLVM): if clang-cl is not found then
+      # OpenSSL is built without assembly code.
+      set(_assembler_dir)
+      if(_openssl_arch STREQUAL "arm64")
+        find_program(OpenSSL_CLANG_CL_EXECUTABLE clang-cl
+          PATHS
+            "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/ARM64/bin"
+            "${CMAKE_GENERATOR_INSTANCE}/VC/Tools/Llvm/x64/bin"
+            "$ENV{ProgramFiles}/LLVM/bin"
+          DOC "clang-cl executable used for assembling OpenSSL's arm64 assembly code"
+          )
+        mark_as_advanced(OpenSSL_CLANG_CL_EXECUTABLE)
+        if(OpenSSL_CLANG_CL_EXECUTABLE)
+          set(_openssl_target VC-WIN64-CLANGASM-ARM)
+          get_filename_component(_assembler_dir ${OpenSSL_CLANG_CL_EXECUTABLE} DIRECTORY)
+        else()
+          message(STATUS "SuperBuild - ${proj}: clang-cl not found, OpenSSL is built without assembly code, "
+            "which makes cryptographic operations slower. Install the \"C++ Clang Compiler for Windows\" "
+            "component of Visual Studio or set OpenSSL_CLANG_CL_EXECUTABLE.")
+          list(APPEND _openssl_options no-asm)
+        endif()
+      else()
+        set(OpenSSL_NASM_EXECUTABLE "" CACHE FILEPATH "NASM executable used for building OpenSSL (NASM is downloaded if not set)")
+        mark_as_advanced(OpenSSL_NASM_EXECUTABLE)
+        if(OpenSSL_NASM_EXECUTABLE)
+          get_filename_component(_assembler_dir ${OpenSSL_NASM_EXECUTABLE} DIRECTORY)
+        else()
+          # Same NASM package and SHA512 as vcpkg uses, see
+          # https://github.com/microsoft/vcpkg/blob/master/scripts/cmake/vcpkg_find_acquire_program(NASM).cmake
+          set(_nasm_version "3.01")
+          set(_assembler_dir ${CMAKE_BINARY_DIR}/${proj}-nasm)
+          ExternalProject_Add(${proj}-nasm
+            URL
+              https://www.nasm.us/pub/nasm/releasebuilds/${_nasm_version}/win64/nasm-${_nasm_version}-win64.zip
+              https://www.nasm.dev/pub/nasm/releasebuilds/${_nasm_version}/win64/nasm-${_nasm_version}-win64.zip
+              https://vcpkg.github.io/assets/nasm/nasm-${_nasm_version}-win64.zip
+            URL_HASH SHA512=771c238ddb17c98d5736ccaba4ade1d1601d896f09e588489cb43a4f6381bc0ae14d1869f5316fe94f847f54867e65cf12665529b1e7ad88e5e7d3e162719a4f
+            DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
+            SOURCE_DIR ${_assembler_dir}
+            CONFIGURE_COMMAND ""
+            BUILD_COMMAND ""
+            INSTALL_COMMAND ""
+            )
+          list(APPEND _tool_dependencies ${proj}-nasm)
+        endif()
+      endif()
     else()
       if(APPLE)
         # If no architecture is specified then OpenSSL detects it
@@ -285,6 +335,10 @@ set(ENV{VS_UNICODE_OUTPUT} \"\")
             file(APPEND ${_env_script} "set(ENV{${_name}} \"${_value}\")\n")
           endif()
         endforeach()
+      endif()
+      if(_assembler_dir)
+        # OpenSSL's makefile runs "nasm" or "clang-cl.exe" from PATH
+        file(APPEND ${_env_script} "set(ENV{PATH} \"${_assembler_dir};\$ENV{PATH}\")\n")
       endif()
     else()
       ExternalProject_Write_SetBuildEnv_Commands(${_env_script})
@@ -359,7 +413,7 @@ ExternalProject_Execute(${proj} \"install\" ${_make_command} install_dev install
       INSTALL_COMMAND ${CMAKE_COMMAND} -P ${_install_script}
       DEPENDS
         ${${proj}_DEPENDENCIES}
-        ${_perl_dependencies}
+        ${_tool_dependencies}
       )
 
     set(OpenSSL_DIR ${EP_INSTALL_DIR})
