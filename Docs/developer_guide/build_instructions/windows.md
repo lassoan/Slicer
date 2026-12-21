@@ -103,7 +103,6 @@ cd C:\D
 
 Notes for ARM64 builds:
 - Use a native ARM64 CMake (the `windows-arm64` installer from cmake.org, or the CMake bundled with Visual Studio 2026 at `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`).
-- There is no pre-compiled OpenSSL package for Windows ARM64, therefore OpenSSL (version 3.5) is built from source during the build. OpenSSL's configure script requires a native Windows Perl: a portable [Strawberry Perl](https://strawberryperl.com/) is downloaded automatically into the build tree. To use an already installed native Perl instead, set `OpenSSL_PERL_EXECUTABLE` (for example `-DOpenSSL_PERL_EXECUTABLE:FILEPATH=C:/Strawberry/perl/bin/perl.exe`). The Perl that comes with Git for Windows cannot be used.
 - Some Python packages do not provide pre-built packages for Windows ARM64:
   - SimpleITK is built from source during the build, which adds a few hours to the build time.
   - dcmqi (used for DICOM segmentation and structured report import/export) only provides x64 executables, which run using emulation. They require the x64 Visual C++ redistributable.

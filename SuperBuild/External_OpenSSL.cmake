@@ -43,331 +43,69 @@ endif()
 if(NOT DEFINED OPENSSL_LIBRARIES
    AND NOT (${_has_openssl_libraries}) AND NOT Slicer_USE_SYSTEM_${proj})
 
-  if(TARGET Qt5::Core)
-    set(_qt_version ${Qt5_VERSION_MAJOR}.${Qt5_VERSION_MINOR}.${Qt5_VERSION_PATCH})
-  elseif(TARGET Qt6::Core)
-    set(_qt_version ${Qt6_VERSION_MAJOR}.${Qt6_VERSION_MINOR}.${Qt6_VERSION_PATCH})
-  else()
-    message(FATAL_ERROR "Failed to locate target Qt5::Core or Qt6::Core")
+  # OpenSSL is either built from source (on all platforms) or, on Windows, a
+  # pre-built package is downloaded (built from the same OpenSSL source package
+  # by the GitHub Actions workflow of https://github.com/Slicer/Slicer-OpenSSL).
+  # Building OpenSSL from source on Windows requires a native Windows Perl and
+  # takes about 10-30 minutes, therefore pre-built packages are used by default.
+  set(_default_use_prebuilt OFF)
+  if(WIN32)
+    set(_default_use_prebuilt ON)
+  endif()
+  option(Slicer_USE_PREBUILT_${proj} "Download pre-built ${proj} libraries instead of building ${proj} from source (Windows only)" ${_default_use_prebuilt})
+  mark_as_advanced(Slicer_USE_PREBUILT_${proj})
+  if(Slicer_USE_PREBUILT_${proj} AND NOT WIN32)
+    message(FATAL_ERROR "Pre-built ${proj} libraries are only available for Windows. Set Slicer_USE_PREBUILT_${proj} to OFF.")
   endif()
 
-  #------------------------------------------------------------------------------
-  if(UNIX)
-    # Starting with Qt 5.12.4, official Qt binaries are built against OpenSSL 1.1.1
-    # See https://www.qt.io/blog/2019/06/17/qt-5-12-4-released-support-openssl-1-1-1
-    set(_default_version "1.1.1w")
+  # Qt 6 official binaries are built against OpenSSL 3.
+  set(_default_version "3.5.10")
+  set(OPENSSL_DOWNLOAD_VERSION "${_default_version}" CACHE STRING "Version of OpenSSL to download")
+  set_property(CACHE OPENSSL_DOWNLOAD_VERSION PROPERTY STRINGS "3.5.10")
 
-    set(OPENSSL_DOWNLOAD_VERSION "${_default_version}" CACHE STRING "Version of OpenSSL source package to download")
-    set_property(CACHE OPENSSL_DOWNLOAD_VERSION PROPERTY STRINGS "1.1.1g" "1.1.1w")
+  if(Slicer_ARCHITECTURE STREQUAL "arm64")
+    set(_openssl_arch "arm64")
+  elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(_openssl_arch "x64")
+  else()
+    set(_openssl_arch "x86")
+  endif()
 
-    # Workaround linking error when building against non-system zlib on macOS
-    # See https://github.com/openssl/openssl/pull/12238
-    set(OpenSSL_1.1.1g_URL https://github.com/Slicer/Slicer-OpenSSL/releases/download/sources/openssl-1.1.1g-pr12238.tar.gz)
-    set(OpenSSL_1.1.1g_MD5 4765dcd60bcbed784c59ad7c2ca2b841)
-
-    # Workaround linking error when building against non-system zlib on macOS
-    # See https://github.com/openssl/openssl/pull/12238
-    set(OpenSSL_1.1.1w_URL https://github.com/Slicer/Slicer-OpenSSL/releases/download/sources/openssl-1.1.1w-pr12238.tar.gz)
-    set(OpenSSL_1.1.1w_MD5 6d9543e9fbfac5914a8597e3a14c4ece)
-
-    if(NOT DEFINED OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_URL)
-      message(FATAL_ERROR "There is no source version of OpenSSL ${OPENSSL_DOWNLOAD_VERSION} available.
-You could either:
+  set(_error_msg_options "You could either:
  (1) disable SSL support configuring with option Slicer_USE_PYTHONQT_WITH_OPENSSL:BOOL=OFF
  or
  (2) configure Slicer providing your own version of OpenSSL that matches the version
-     of OpenSSL also used to compile Qt library.
-     The options to specify are OPENSSL_INCLUDE_DIR, OPENSSL_SSL_LIBRARY, OPENSSL_CRYPTO_LIBRARY.")
-    endif()
-
-    #------------------------------------------------------------------------------
-    set(EP_SOURCE_DIR ${CMAKE_BINARY_DIR}/${proj})
-
-    include(ExternalProjectForNonCMakeProject)
-
-    # environment
-    set(_env_script ${CMAKE_BINARY_DIR}/${proj}_Env.cmake)
-    ExternalProject_Write_SetBuildEnv_Commands(${_env_script})
-    file(APPEND ${_env_script}
-"#------------------------------------------------------------------------------
-# Added by '${CMAKE_CURRENT_LIST_FILE}'
-include(\"${Slicer_CMAKE_DIR}/ExternalProjectForNonCMakeProject.cmake\")
-set(CMAKE_BINARY_DIR \"${CMAKE_BINARY_DIR}\")
-set(ENV{VS_UNICODE_OUTPUT} \"\")
-set(Slicer_USE_SYSTEM_zlib ${Slicer_USE_SYSTEM_zlib})
-")
-    if(APPLE)
-      file(APPEND ${_env_script}
-"# Hint OpenSSL that we prefer a 64-bit build.
-  set(ENV{KERNEL_BITS} \"64\")
-  # Allow 'sysctl' executable used in OpenSSL config script to be found.
-  # This is required when building Slicer using a cronjob where the
-  # default environment is restricted.
-  set(ENV{PATH} \"/usr/sbin:\$ENV{PATH}\")
-
-  # Allow the SDKROOT to be found on macOS when building OpenSSL.
-  # For more details, see https://github.com/Slicer/Slicer/issues/4681.
-  # This is needed to find standard header files and avoid errors
-  # like the following:
-  # | ./cryptlib.h:62:11: fatal error: 'stdlib.h' file not found
-  # | # include <stdlib.h>
-  # |
-  if(NOT DEFINED ENV{SDKROOT})
-    set(ENV{SDKROOT} \"\${CMAKE_OSX_SYSROOT}\")
-  endif()
-")
-    endif()
-
-    get_filename_component(_zlib_library_dir ${ZLIB_LIBRARY} PATH)
-
-    # configure step
-    set(_configure_script ${CMAKE_BINARY_DIR}/${proj}_configure_step.cmake)
-    file(WRITE ${_configure_script}
-"include(\"${_env_script}\")
-set(${proj}_WORKING_DIR \"${EP_SOURCE_DIR}\")
-if(NOT Slicer_USE_SYSTEM_zlib)
-ExternalProject_Execute(${proj} \"configure-zlib\" cp ${ZLIB_LIBRARY} ${_zlib_library_dir}/libz.a
-  )
-endif()
-if(APPLE AND NOT \"\${CMAKE_OSX_ARCHITECTURES}\" STREQUAL \"\")
-  set(_openssl_target)
-  if(\"\${CMAKE_OSX_ARCHITECTURES}\" STREQUAL \"arm64\")
-    set(_openssl_target darwin64-arm64-cc)
-  elseif(\"\${CMAKE_OSX_ARCHITECTURES}\" STREQUAL \"x86_64\")
-    set(_openssl_target darwin64-x86_64-cc)
-  endif()
-
-  if(_openssl_target)
-    ExternalProject_Execute(${proj} \"configure\" perl ./Configure \${_openssl_target} --prefix=${EP_SOURCE_DIR} --openssldir=${EP_SOURCE_DIR} --libdir=${EP_SOURCE_DIR} --with-zlib-lib=${_zlib_library_dir} --with-zlib-include=${ZLIB_INCLUDE_DIR} threads zlib shared
-      )
-  else()
-    ExternalProject_Execute(${proj} \"configure\" sh config --prefix=${EP_SOURCE_DIR} --openssldir=${EP_SOURCE_DIR} --libdir=${EP_SOURCE_DIR} --with-zlib-lib=${_zlib_library_dir} --with-zlib-include=${ZLIB_INCLUDE_DIR} threads zlib shared
-      )
-  endif()
-else()
-  ExternalProject_Execute(${proj} \"configure\" sh config --prefix=${EP_SOURCE_DIR} --openssldir=${EP_SOURCE_DIR} --libdir=${EP_SOURCE_DIR} --with-zlib-lib=${_zlib_library_dir} --with-zlib-include=${ZLIB_INCLUDE_DIR} threads zlib shared
-    )
-endif()
-")
-
-    # build step
-    set(_build_script ${CMAKE_BINARY_DIR}/${proj}_build_step.cmake)
-    file(WRITE ${_build_script}
-"include(\"${_env_script}\")
-set(OPENSSL_DOWNLOAD_VERSION \"${OPENSSL_DOWNLOAD_VERSION}\")
-set(jflag \"\")
-if(OPENSSL_DOWNLOAD_VERSION VERSION_LESS \"1.1.0\")
-  # Unset MAKEFLAGS to avoid \"warning: -jN forced in submake: disabling jobserver mode.\"
-  unset(ENV{MAKEFLAGS})
-  set(jflag \"-j1\")
-endif()
-set(${proj}_WORKING_DIR \"${EP_SOURCE_DIR}\")
-ExternalProject_Execute(${proj} \"build\" make \${jflag} build_libs)
-")
-
-    #------------------------------------------------------------------------------
-    ExternalProject_Add(${proj}
-      ${${proj}_EP_ARGS}
-      URL ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_URL}
-      URL_MD5 ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_MD5}
-      DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
-      SOURCE_DIR ${EP_SOURCE_DIR}
-      BUILD_IN_SOURCE 1
-      PATCH_COMMAND ${CMAKE_COMMAND} -P ${_configure_script}
-      CONFIGURE_COMMAND ""
-      BUILD_COMMAND ${CMAKE_COMMAND} -P ${_build_script}
-      INSTALL_COMMAND ""
-      DEPENDS
-        ${${proj}_DEPENDENCIES}
-      )
-
-    # To address "-Wnonportable-include-path" warning, resolve "e_os2.h" symlink found
-    # in ${EP_SOURCE_DIR}/include/openssl.
-    # See https://github.com/Slicer/Slicer/issues/4875
-    ExternalProject_Add_Step(${proj} resolve_e_os2_symlink
-      COMMAND ${CMAKE_COMMAND}
-        -DOPENSSL_SOURCE_DIR:PATH=${EP_SOURCE_DIR}
-        -P ${Slicer_SOURCE_DIR}/SuperBuild/OpenSSL_resolve_e_os2_symlink.cmake
-      DEPENDEES configure
-      DEPENDERS build
-      )
-
-    set(OpenSSL_DIR ${EP_SOURCE_DIR})
-    set(OPENSSL_INCLUDE_DIR ${OpenSSL_DIR}/include)
-    set(OPENSSL_LIBRARY_DIR ${OpenSSL_DIR})
-    set(OPENSSL_EXPORT_LIBRARY_DIR ${OpenSSL_DIR})
-
-    set(OPENSSL_CRYPTO_LIBRARY ${OPENSSL_LIBRARY_DIR}/libcrypto${CMAKE_SHARED_LIBRARY_SUFFIX})
-    set(OPENSSL_SSL_LIBRARY ${OPENSSL_LIBRARY_DIR}/libssl${CMAKE_SHARED_LIBRARY_SUFFIX})
-
-    ExternalProject_Message(${proj} "OPENSSL_CRYPTO_LIBRARY:${OPENSSL_CRYPTO_LIBRARY}")
-    ExternalProject_Message(${proj} "OPENSSL_SSL_LIBRARY:${OPENSSL_SSL_LIBRARY}")
+     of OpenSSL also used to compile Qt library.")
 
   #------------------------------------------------------------------------------
-  elseif(WIN32 AND Slicer_ARCHITECTURE STREQUAL "arm64")
+  if(Slicer_USE_PREBUILT_${proj})
 
-    # There is no pre-compiled OpenSSL package for Windows ARM64, therefore
-    # OpenSSL is built from source using nmake and the Visual Studio toolchain.
-    # OpenSSL 3.x is required: OpenSSL 1.1.1 built for VC-WIN64-ARM crashes
-    # during TLS handshake.
-    set(_default_version "3.5.9")
-    set(OPENSSL_DOWNLOAD_VERSION "${_default_version}" CACHE STRING "Version of OpenSSL source package to download")
-    set_property(CACHE OPENSSL_DOWNLOAD_VERSION PROPERTY STRINGS "3.5.9")
-
-    set(OpenSSL_3.5.9_URL https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz)
-    set(OpenSSL_3.5.9_SHA256 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a)
-
-    if(NOT DEFINED OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_URL)
-      message(FATAL_ERROR "There is no source version of OpenSSL ${OPENSSL_DOWNLOAD_VERSION} available.
-You could either:
- (1) disable SSL support configuring with option Slicer_USE_PYTHONQT_WITH_OPENSSL:BOOL=OFF
- or
- (2) configure Slicer providing your own version of OpenSSL.
-     The options to specify are OPENSSL_INCLUDE_DIR, LIB_EAY_RELEASE and SSL_EAY_RELEASE.")
-    endif()
-
-    # OpenSSL configure script requires a native Windows Perl (MSYS Perl
-    # distributed with Git for Windows is not supported). If no Perl is
-    # specified then a portable Strawberry Perl is downloaded.
-    set(OpenSSL_PERL_EXECUTABLE "" CACHE FILEPATH "Native Windows Perl executable used for configuring OpenSSL (Strawberry Perl is downloaded if not set)")
-    mark_as_advanced(OpenSSL_PERL_EXECUTABLE)
-    set(_perl_dependencies)
-    if(OpenSSL_PERL_EXECUTABLE)
-      set(_perl_executable ${OpenSSL_PERL_EXECUTABLE})
-    else()
-      set(_perl_dir ${CMAKE_BINARY_DIR}/${proj}-perl)
-      ExternalProject_Add(${proj}-perl
-        URL https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip
-        URL_HASH SHA256=6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690
-        DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
-        SOURCE_DIR ${_perl_dir}
-        CONFIGURE_COMMAND ""
-        BUILD_COMMAND ""
-        INSTALL_COMMAND ""
-        )
-      set(_perl_executable ${_perl_dir}/perl/bin/perl.exe)
-      set(_perl_dependencies ${proj}-perl)
-    endif()
-
-    # nmake and the compiler are not available in the environment of Visual
-    # Studio custom build steps, therefore commands are run after calling vcvarsall.
-    set(_cmd_wrapper)
-    if(CMAKE_GENERATOR MATCHES "Visual Studio")
-      if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64)$")
-        set(_vcvarsall_arch "arm64")
-      else()
-        set(_vcvarsall_arch "x64_arm64")
-      endif()
-      set(_vcvarsall_vcvars_ver)
-      if(DEFINED CMAKE_VS_PLATFORM_TOOLSET_VERSION)
-        set(_vcvarsall_vcvars_ver "-vcvars_ver=${CMAKE_VS_PLATFORM_TOOLSET_VERSION}")
-      endif()
-      set(_cmd_wrapper ${CMAKE_BINARY_DIR}/${proj}_vcvars_wrapper.bat)
-      file(WRITE ${_cmd_wrapper}
-"@call \"${CMAKE_GENERATOR_INSTANCE}/VC/Auxiliary/Build/vcvarsall.bat\" ${_vcvarsall_arch} ${_vcvarsall_vcvars_ver} >nul
-@set VS_UNICODE_OUTPUT=
-@%*
-")
-    endif()
-
-    set(EP_SOURCE_DIR ${CMAKE_BINARY_DIR}/${proj})
-    set(EP_INSTALL_DIR ${CMAKE_BINARY_DIR}/${proj}-install)
-
-    ExternalProject_Add(${proj}
-      ${${proj}_EP_ARGS}
-      URL ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_URL}
-      URL_HASH SHA256=${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_SHA256}
-      DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
-      SOURCE_DIR ${EP_SOURCE_DIR}
-      INSTALL_DIR ${EP_INSTALL_DIR}
-      BUILD_IN_SOURCE 1
-      CONFIGURE_COMMAND ${_cmd_wrapper} ${_perl_executable} Configure VC-WIN64-ARM shared no-tests
-        --prefix=${EP_INSTALL_DIR} --openssldir=${EP_INSTALL_DIR}/ssl
-      BUILD_COMMAND ${_cmd_wrapper} nmake build_libs
-      INSTALL_COMMAND ${_cmd_wrapper} nmake install_dev install_runtime_libs
-      DEPENDS
-        ${${proj}_DEPENDENCIES}
-        ${_perl_dependencies}
-      )
-
-    # Python "_ssl" extension expects "applink.c", which OpenSSL only installs
-    # for targets using OPENSSL_USE_APPLINK (not the case for VC-WIN64-ARM).
-    ExternalProject_Add_Step(${proj} install_applink
-      COMMAND ${CMAKE_COMMAND} -E copy ${EP_SOURCE_DIR}/ms/applink.c ${EP_INSTALL_DIR}/include/openssl/applink.c
-      DEPENDEES install
-      )
-
-    set(OpenSSL_DIR ${EP_INSTALL_DIR})
-    set(OPENSSL_INCLUDE_DIR "${OpenSSL_DIR}/include")
-    set(OPENSSL_LIBRARY_DIR "${OpenSSL_DIR}/lib")
-    set(OPENSSL_EXPORT_LIBRARY_DIR "${OpenSSL_DIR}/bin")
-
-    # OpenSSL exposes a C interface, so the same release-mode libraries can be
-    # used in all build configurations.
-    set(LIB_EAY_DEBUG "${OPENSSL_LIBRARY_DIR}/libcrypto.lib")
-    set(LIB_EAY_RELEASE "${OPENSSL_LIBRARY_DIR}/libcrypto.lib")
-    set(SSL_EAY_DEBUG "${OPENSSL_LIBRARY_DIR}/libssl.lib")
-    set(SSL_EAY_RELEASE "${OPENSSL_LIBRARY_DIR}/libssl.lib")
-
-    ExternalProject_Message(${proj} "LIB_EAY_RELEASE:${LIB_EAY_RELEASE}")
-    ExternalProject_Message(${proj} "SSL_EAY_RELEASE:${SSL_EAY_RELEASE}")
-
-  #------------------------------------------------------------------------------
-  elseif(WIN32)
-
-    # Starting with Qt 5.12.4, official Qt binaries are built against OpenSSL 1.1.1
-    # See https://www.qt.io/blog/2019/06/17/qt-5-12-4-released-support-openssl-1-1-1
-    set(_default_version "1.1.1g")
-    set(OPENSSL_DOWNLOAD_VERSION "${_default_version}" CACHE STRING "Version of OpenSSL pre-compiled package to download.")
-    set_property(CACHE OPENSSL_DOWNLOAD_VERSION PROPERTY STRINGS "1.1.1g")
-
-    # Starting with Qt 4.8.6, we compiled [1] OpenSSL binaries specifically for each
-    # version of Microsoft Visual Studio. To understand the motivation, read below.
+    # Each package contains "Debug" and "Release" install trees. OpenSSL exposes
+    # a C interface and links against the dynamic C runtime (/MD), so packages
+    # built with Visual Studio 2015 or later can be used with any later version
+    # of Visual Studio.
     #
-    # As explained in [2][3], if a library meets these two conditions:
-    #   (a) exposes a pure C interface
-    #   (b) is linked against static version of the CRT
-    # the version of the compiler and runtime used to build the library
-    # shouldn't matter.
-    #
-    # That said, since OpenSSL is built as a shared library using the '/MD' [4]
-    # flag, it is not possible to use the same library with different runtime
-    # libraries.
-    #
-    # We found out that '/MD' was used by inspecting the the file 'ms/ntdll.mak'
-    # generated after configuring OpenSSL.
-    #
-    # If you find mistake in this explanation, do not hesitate to submit a patch
-    # to fix this text. Thanks.
-    #
-    # [1] Script used to compile OpenSSL: https://gist.github.com/jcfr/6030240
-    # [2] https://siomsystems.com/mixing-visual-studio-versions/
-    # [3] https://bytes.com/topic/net/answers/505515-compile-different-versions-visual-studio
-    # [4] https://msdn.microsoft.com/en-us/library/2kzt1wy3.aspx
+    # TODO: Change "lassoan" to "Slicer" in the URLs (and update the checksums)
+    # once the packages are published in https://github.com/Slicer/Slicer-OpenSSL.
+    # The release description lists the SHA256 checksum of each package.
+    set(OpenSSL_3.5.10_x64_URL https://github.com/lassoan/Slicer-OpenSSL/releases/download/3.5.10/OpenSSL_3_5_10-install-msvc1944-64.tar.gz)
+    set(OpenSSL_3.5.10_x64_HASH SHA256=824428cbdc26bcb9c9220a4d52998ed379e9aaa0bd35edba5c253e9f32a8a936)
+    set(OpenSSL_3.5.10_arm64_URL https://github.com/lassoan/Slicer-OpenSSL/releases/download/3.5.10/OpenSSL_3_5_10-install-msvc1952-arm64.tar.gz)
+    set(OpenSSL_3.5.10_arm64_HASH SHA256=f70b618a94864bd45304b77151ba22d0bb965a8457062f80b1a15328d9c29a90)
 
-    set(_error_msg "There is no pre-compiled version of OpenSSL ${OPENSSL_DOWNLOAD_VERSION} available for
-this version of visual studio [${MSVC_VERSION}]. You could either:
- (1) disable SSL support configuring with option Slicer_USE_PYTHONQT_WITH_OPENSSL:BOOL=OFF
- or
- (2) configure Slicer providing your own version of OpenSSL that matches the version
-     of OpenSSL also used to compile Qt library.
+    if(NOT DEFINED OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_${_openssl_arch}_URL)
+      message(FATAL_ERROR "There is no pre-compiled version of OpenSSL ${OPENSSL_DOWNLOAD_VERSION} available for
+the ${_openssl_arch} architecture. Set Slicer_USE_PREBUILT_${proj} to OFF to build it from source. ${_error_msg_options}
      The options to specify are OPENSSL_INCLUDE_DIR, LIB_EAY_DEBUG, LIB_EAY_RELEASE,
      SSL_EAY_DEBUG and SSL_EAY_RELEASE.")
-
-    set(OpenSSL_1.1.1g_${MSVC_VERSION}_URL https://github.com/Slicer/Slicer-OpenSSL/releases/download/1.1.1g/OpenSSL_1_1_1g-install-msvc1900-64.tar.gz)
-    set(OpenSSL_1.1.1g_${MSVC_VERSION}_MD5 f89ea6a4fcfb279af30cbe01c1d7f879)
-
-    if(NOT DEFINED OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_${MSVC_VERSION}_URL)
-      message(FATAL_ERROR ${_error_msg})
     endif()
 
-    #------------------------------------------------------------------------------
     set(EP_SOURCE_DIR ${CMAKE_BINARY_DIR}/${proj}-install)
 
     ExternalProject_Add(${proj}
       ${${proj}_EP_ARGS}
-      URL ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_${MSVC_VERSION}_URL}
-      URL_MD5 ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_${MSVC_VERSION}_MD5}
+      URL ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_${_openssl_arch}_URL}
+      URL_HASH ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_${_openssl_arch}_HASH}
       DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
       SOURCE_DIR ${EP_SOURCE_DIR}
       CONFIGURE_COMMAND ""
@@ -402,22 +140,255 @@ this version of visual studio [${MSVC_VERSION}]. You could either:
     set(OPENSSL_LIBRARY_DIR "${OpenSSL_DIR}/lib")
     set(OPENSSL_EXPORT_LIBRARY_DIR "${OpenSSL_DIR}/bin")
 
-    if(OPENSSL_DOWNLOAD_VERSION VERSION_GREATER_EQUAL "1.1.0")
-      set(LIB_EAY_DEBUG "${EP_SOURCE_DIR}/Debug/lib/libcrypto.lib")
-      set(LIB_EAY_RELEASE "${EP_SOURCE_DIR}/Release/lib/libcrypto.lib")
-      set(SSL_EAY_DEBUG "${EP_SOURCE_DIR}/Debug/lib/libssl.lib")
-      set(SSL_EAY_RELEASE "${EP_SOURCE_DIR}/Release/lib/libssl.lib")
-    else()
-      set(LIB_EAY_DEBUG "${EP_SOURCE_DIR}/Debug/lib/libeay32.lib")
-      set(LIB_EAY_RELEASE "${EP_SOURCE_DIR}/Release/lib/libeay32.lib")
-      set(SSL_EAY_DEBUG "${EP_SOURCE_DIR}/Debug/lib/ssleay32.lib")
-      set(SSL_EAY_RELEASE "${EP_SOURCE_DIR}/Release/lib/ssleay32.lib")
+    set(LIB_EAY_DEBUG "${EP_SOURCE_DIR}/Debug/lib/libcrypto.lib")
+    set(LIB_EAY_RELEASE "${EP_SOURCE_DIR}/Release/lib/libcrypto.lib")
+    set(SSL_EAY_DEBUG "${EP_SOURCE_DIR}/Debug/lib/libssl.lib")
+    set(SSL_EAY_RELEASE "${EP_SOURCE_DIR}/Release/lib/libssl.lib")
+
+  #------------------------------------------------------------------------------
+  else()
+
+    # Build from source, using OpenSSL's Perl-based "Configure" script and make
+    # (nmake on Windows). The configure, build and install steps are CMake scripts,
+    # which set up the build environment and run the commands.
+    set(OpenSSL_3.5.10_URL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz)
+    set(OpenSSL_3.5.10_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03)
+
+    if(NOT DEFINED OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_URL)
+      message(FATAL_ERROR "There is no source version of OpenSSL ${OPENSSL_DOWNLOAD_VERSION} available. ${_error_msg_options}")
     endif()
 
+    set(EP_SOURCE_DIR ${CMAKE_BINARY_DIR}/${proj})
+    set(EP_INSTALL_DIR ${CMAKE_BINARY_DIR}/${proj}-install)
+
+    include(ExternalProjectForNonCMakeProject)
+
+    # Perl
+    # On Windows, OpenSSL requires a native Windows Perl (the MSYS Perl distributed
+    # with Git for Windows is not supported). If no Perl is specified then a
+    # portable Strawberry Perl is downloaded.
+    set(_perl_dependencies)
+    if(WIN32)
+      set(OpenSSL_PERL_EXECUTABLE "" CACHE FILEPATH "Native Windows Perl executable used for configuring OpenSSL (Strawberry Perl is downloaded if not set)")
+      mark_as_advanced(OpenSSL_PERL_EXECUTABLE)
+      if(OpenSSL_PERL_EXECUTABLE)
+        set(_perl_executable ${OpenSSL_PERL_EXECUTABLE})
+      else()
+        set(_perl_dir ${CMAKE_BINARY_DIR}/${proj}-perl)
+        ExternalProject_Add(${proj}-perl
+          URL https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip
+          URL_HASH SHA256=6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690
+          DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
+          SOURCE_DIR ${_perl_dir}
+          CONFIGURE_COMMAND ""
+          BUILD_COMMAND ""
+          INSTALL_COMMAND ""
+          )
+        set(_perl_executable ${_perl_dir}/perl/bin/perl.exe)
+        set(_perl_dependencies ${proj}-perl)
+      endif()
+    else()
+      find_program(OpenSSL_PERL_EXECUTABLE perl)
+      mark_as_advanced(OpenSSL_PERL_EXECUTABLE)
+      if(NOT OpenSSL_PERL_EXECUTABLE)
+        message(FATAL_ERROR "Perl is required for building OpenSSL. Set OpenSSL_PERL_EXECUTABLE.")
+      endif()
+      set(_perl_executable ${OpenSSL_PERL_EXECUTABLE})
+    endif()
+
+    # OpenSSL target and options
+    set(_openssl_target)
+    set(_openssl_options shared no-tests
+      --prefix=${EP_INSTALL_DIR}
+      --openssldir=${EP_INSTALL_DIR}/ssl
+      --libdir=lib
+      )
+    if(WIN32)
+      if(_openssl_arch STREQUAL "arm64")
+        set(_openssl_target VC-WIN64-ARM)
+      elseif(_openssl_arch STREQUAL "x64")
+        set(_openssl_target VC-WIN64A)
+      else()
+        set(_openssl_target VC-WIN32)
+      endif()
+      # Assembly sources would require NASM on x64 and x86
+      list(APPEND _openssl_options no-asm)
+      set(_make_command nmake)
+    else()
+      if(APPLE)
+        # If no architecture is specified then OpenSSL detects it
+        if(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+          set(_openssl_target darwin64-arm64-cc)
+        elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+          set(_openssl_target darwin64-x86_64-cc)
+        endif()
+      endif()
+      get_filename_component(_zlib_library_dir ${ZLIB_LIBRARY} PATH)
+      list(APPEND _openssl_options threads zlib
+        --with-zlib-lib=${_zlib_library_dir}
+        --with-zlib-include=${ZLIB_INCLUDE_DIR}
+        )
+      set(_make_command make)
+    endif()
+
+    # Environment
+    set(_env_script ${CMAKE_BINARY_DIR}/${proj}_Env.cmake)
+    if(WIN32)
+      # Compiler options are set by OpenSSL's Configure script for the selected
+      # target, therefore only the Visual Studio environment is needed.
+      file(WRITE ${_env_script}
+"include(\"${Slicer_CMAKE_DIR}/ExternalProjectForNonCMakeProject.cmake\")
+set(CMAKE_BINARY_DIR \"${CMAKE_BINARY_DIR}\")
+set(ENV{VS_UNICODE_OUTPUT} \"\")
+")
+      if(CMAKE_GENERATOR MATCHES "Visual Studio")
+        # nmake and the compiler are not available in the environment of Visual
+        # Studio custom build steps. Get the environment of the Visual Studio
+        # instance and architecture selected by CMake from vcvarsall.bat.
+        if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64)$")
+          set(_vcvars_host "arm64")
+        else()
+          set(_vcvars_host "amd64")
+        endif()
+        if(_openssl_arch STREQUAL "arm64")
+          set(_vcvars_target "arm64")
+        elseif(_openssl_arch STREQUAL "x64")
+          set(_vcvars_target "amd64")
+        else()
+          set(_vcvars_target "x86")
+        endif()
+        if(_vcvars_host STREQUAL _vcvars_target)
+          set(_vcvars_arch "${_vcvars_host}")
+        else()
+          set(_vcvars_arch "${_vcvars_host}_${_vcvars_target}")
+        endif()
+        set(_vcvars_ver)
+        if(CMAKE_VS_PLATFORM_TOOLSET_VERSION)
+          set(_vcvars_ver "-vcvars_ver=${CMAKE_VS_PLATFORM_TOOLSET_VERSION}")
+        endif()
+        file(TO_NATIVE_PATH "${CMAKE_GENERATOR_INSTANCE}/VC/Auxiliary/Build/vcvarsall.bat" _vcvarsall)
+        execute_process(
+          COMMAND cmd /c call ${_vcvarsall} ${_vcvars_arch} ${_vcvars_ver} >nul 2>nul && set
+          OUTPUT_VARIABLE _vcvars_output
+          RESULT_VARIABLE _vcvars_result
+          )
+        if(NOT _vcvars_result EQUAL 0)
+          message(FATAL_ERROR "${proj}: '${_vcvarsall} ${_vcvars_arch} ${_vcvars_ver}' failed")
+        endif()
+        string(REPLACE ";" "|" _vcvars_output "${_vcvars_output}")
+        string(REPLACE "\n" ";" _vcvars_lines "${_vcvars_output}")
+        foreach(_line IN LISTS _vcvars_lines)
+          if(_line MATCHES "^(PATH|INCLUDE|LIB|LIBPATH)=(.*)$")
+            set(_name "${CMAKE_MATCH_1}")
+            string(REPLACE "|" ";" _value "${CMAKE_MATCH_2}")
+            file(TO_CMAKE_PATH "${_value}" _value)
+            file(APPEND ${_env_script} "set(ENV{${_name}} \"${_value}\")\n")
+          endif()
+        endforeach()
+      endif()
+    else()
+      ExternalProject_Write_SetBuildEnv_Commands(${_env_script})
+      file(APPEND ${_env_script}
+"#------------------------------------------------------------------------------
+# Added by '${CMAKE_CURRENT_LIST_FILE}'
+include(\"${Slicer_CMAKE_DIR}/ExternalProjectForNonCMakeProject.cmake\")
+set(CMAKE_BINARY_DIR \"${CMAKE_BINARY_DIR}\")
+")
+      if(APPLE)
+        file(APPEND ${_env_script}
+"# Allow 'sysctl' executable used in OpenSSL Configure script to be found.
+# This is required when building Slicer using a cronjob where the
+# default environment is restricted.
+set(ENV{PATH} \"/usr/sbin:\$ENV{PATH}\")
+")
+      endif()
+    endif()
+
+    # Step scripts
+    set(_configure_args)
+    foreach(_arg IN ITEMS ${_perl_executable} Configure ${_openssl_target} ${_openssl_options})
+      string(APPEND _configure_args " \"${_arg}\"")
+    endforeach()
+
+    set(_configure_script ${CMAKE_BINARY_DIR}/${proj}_configure_step.cmake)
+    file(WRITE ${_configure_script}
+"include(\"${_env_script}\")
+set(${proj}_WORKING_DIR \"${EP_SOURCE_DIR}\")
+")
+    if(UNIX AND NOT Slicer_USE_SYSTEM_zlib)
+      # OpenSSL links against "libz"
+      file(APPEND ${_configure_script}
+"ExternalProject_Execute(${proj} \"configure-zlib\" \"${CMAKE_COMMAND}\" -E copy \"${ZLIB_LIBRARY}\" \"${_zlib_library_dir}/libz.a\")
+")
+    endif()
+    file(APPEND ${_configure_script}
+"ExternalProject_Execute(${proj} \"configure\"${_configure_args})
+")
+
+    set(_build_script ${CMAKE_BINARY_DIR}/${proj}_build_step.cmake)
+    file(WRITE ${_build_script}
+"include(\"${_env_script}\")
+set(${proj}_WORKING_DIR \"${EP_SOURCE_DIR}\")
+ExternalProject_Execute(${proj} \"build\" ${_make_command} build_libs)
+")
+
+    set(_install_script ${CMAKE_BINARY_DIR}/${proj}_install_step.cmake)
+    file(WRITE ${_install_script}
+"include(\"${_env_script}\")
+set(${proj}_WORKING_DIR \"${EP_SOURCE_DIR}\")
+ExternalProject_Execute(${proj} \"install\" ${_make_command} install_dev install_runtime_libs)
+")
+    if(WIN32)
+      # Python "_ssl" extension expects "applink.c", which OpenSSL only installs
+      # for targets using OPENSSL_USE_APPLINK (not the case for VC-WIN64-ARM).
+      file(APPEND ${_install_script}
+"file(COPY \"${EP_SOURCE_DIR}/ms/applink.c\" DESTINATION \"${EP_INSTALL_DIR}/include/openssl\")
+")
+    endif()
+
+    ExternalProject_Add(${proj}
+      ${${proj}_EP_ARGS}
+      URL ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_URL}
+      URL_HASH ${OpenSSL_${OPENSSL_DOWNLOAD_VERSION}_HASH}
+      DOWNLOAD_DIR ${CMAKE_BINARY_DIR}
+      SOURCE_DIR ${EP_SOURCE_DIR}
+      INSTALL_DIR ${EP_INSTALL_DIR}
+      BUILD_IN_SOURCE 1
+      CONFIGURE_COMMAND ${CMAKE_COMMAND} -P ${_configure_script}
+      BUILD_COMMAND ${CMAKE_COMMAND} -P ${_build_script}
+      INSTALL_COMMAND ${CMAKE_COMMAND} -P ${_install_script}
+      DEPENDS
+        ${${proj}_DEPENDENCIES}
+        ${_perl_dependencies}
+      )
+
+    set(OpenSSL_DIR ${EP_INSTALL_DIR})
+    set(OPENSSL_INCLUDE_DIR "${OpenSSL_DIR}/include")
+    set(OPENSSL_LIBRARY_DIR "${OpenSSL_DIR}/lib")
+
+    if(WIN32)
+      set(OPENSSL_EXPORT_LIBRARY_DIR "${OpenSSL_DIR}/bin")
+      # OpenSSL exposes a C interface, so the same release-mode libraries can be
+      # used in all build configurations.
+      set(LIB_EAY_DEBUG "${OPENSSL_LIBRARY_DIR}/libcrypto.lib")
+      set(LIB_EAY_RELEASE "${OPENSSL_LIBRARY_DIR}/libcrypto.lib")
+      set(SSL_EAY_DEBUG "${OPENSSL_LIBRARY_DIR}/libssl.lib")
+      set(SSL_EAY_RELEASE "${OPENSSL_LIBRARY_DIR}/libssl.lib")
+    else()
+      set(OPENSSL_EXPORT_LIBRARY_DIR "${OPENSSL_LIBRARY_DIR}")
+      set(OPENSSL_CRYPTO_LIBRARY ${OPENSSL_LIBRARY_DIR}/libcrypto${CMAKE_SHARED_LIBRARY_SUFFIX})
+      set(OPENSSL_SSL_LIBRARY ${OPENSSL_LIBRARY_DIR}/libssl${CMAKE_SHARED_LIBRARY_SUFFIX})
+    endif()
+  endif()
+
+  if(WIN32)
     ExternalProject_Message(${proj} "LIB_EAY_DEBUG:${LIB_EAY_DEBUG}")
     ExternalProject_Message(${proj} "LIB_EAY_RELEASE:${LIB_EAY_RELEASE}")
     ExternalProject_Message(${proj} "SSL_EAY_DEBUG:${SSL_EAY_DEBUG}")
     ExternalProject_Message(${proj} "SSL_EAY_RELEASE:${SSL_EAY_RELEASE}")
+  else()
+    ExternalProject_Message(${proj} "OPENSSL_CRYPTO_LIBRARY:${OPENSSL_CRYPTO_LIBRARY}")
+    ExternalProject_Message(${proj} "OPENSSL_SSL_LIBRARY:${OPENSSL_SSL_LIBRARY}")
   endif()
 
   ExternalProject_GenerateProjectDescription_Step(${proj}
