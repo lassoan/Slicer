@@ -57,13 +57,26 @@ class TwoCLIsInParallelTestLogic(ScriptedLoadableModuleLogic):
 
         self.parameters = {}
         self.success = False
+        self.cliNode1 = None
 
     def runModule1(self):
         cliModule = slicer.modules.cli4test
         cliNode = slicer.cli.createNode(cliModule)
         cliNode.SetName("CLIModule1")
         self.addObserver(cliNode, self.StatusModifiedEvent, self.onModule1Modified)
-        cliNode = slicer.cli.run(cliModule, cliNode, self.parameters, False)
+        self.cliNode1 = slicer.cli.run(cliModule, cliNode, self.parameters, False)
+
+    def waitForModule1(self, timeoutSec=60.0):
+        """Wait until the module that was started in the background is finished.
+        Returns True if the module is completed successfully.
+        """
+        import time
+
+        startTime = time.time()
+        while self.cliNode1.IsBusy() and time.time() - startTime < timeoutSec:
+            slicer.app.processEvents()
+            time.sleep(0.01)
+        return self.cliNode1.GetStatusString() == "Completed"
 
     def onModule1Modified(self, cliNode, event):
         print("--", cliNode.GetStatusString(), ":", cliNode.GetName())
@@ -129,5 +142,9 @@ class TwoCLIsInParallelTestTest(ScriptedLoadableModuleTest):
         self.delayDisplay("... Waiting to start module 2 ...")
         logic.runModule2()
         self.assertTrue(logic.success)
+
+        # Module 1 is executed in the background and it is usually still running at this point.
+        # Wait for it to make sure both modules are completed successfully.
+        self.assertTrue(logic.waitForModule1())
 
         self.delayDisplay("Two CLIs in parallel test passed !")

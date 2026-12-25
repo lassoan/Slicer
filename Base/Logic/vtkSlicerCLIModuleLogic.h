@@ -27,6 +27,7 @@ class vtkMRMLModelHierarchyNode;
 class MRMLIDMap;
 
 // STL includes
+#include <memory>
 #include <string>
 
 #include "vtkSlicerBaseLogic.h"
@@ -147,7 +148,20 @@ protected:
   std::string FindHiddenNodeID(const ModuleDescription& d, const ModuleParameter& p);
 
   // The method that runs the command line module
-  void ApplyTask(void* clientdata);
+  struct TaskContext;
+
+  /// Prepare execution of the module: write the input data to files and build the command line.
+  /// It must be called in the main thread, because it uses the scene and the nodes.
+  /// Returns nullptr if the module cannot be executed.
+  std::shared_ptr<TaskContext> PrepareTask(vtkMRMLCommandLineModuleNode* node);
+
+  /// Execute the module using the context that was created by PrepareTask().
+  /// It may be called in any thread.
+  void ExecuteTask(TaskContext* context);
+
+  /// Request loading of the results of the module into the scene.
+  /// It must be called in the main thread, after ExecuteTask() is completed.
+  void FinishTask(TaskContext* context);
 
   // Communicate progress back to the node
   static void ProgressCallback(void*);
