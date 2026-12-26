@@ -205,7 +205,7 @@ public:
 
   /// Save the current progress so that it can be applied to the node in the main thread.
   /// Must be called from the thread that executes the task.
-  /// Returns true if ApplyReportedProgress() has to be requested to be called in the main thread.
+  /// Returns true if CopyReportedProgressToNode() has to be requested to be called in the main thread.
   bool ReportProgress()
   {
     std::lock_guard<std::mutex> lock(this->ReportedProgressLock);
@@ -214,22 +214,22 @@ public:
     this->ProcessInformation.ProgressMessage[sizeof(this->ProcessInformation.ProgressMessage) - 1] = '\0';
     this->ReportedProgressMessage = this->ProcessInformation.ProgressMessage;
     this->ReportedElapsedTime = this->ProcessInformation.ElapsedTime;
-    if (this->ApplyReportedProgressRequested)
+    if (this->CopyReportedProgressToNodeRequested)
     {
-      // The already requested call will apply the latest values
+      // The already requested call will copy the latest values
       return false;
     }
-    this->ApplyReportedProgressRequested = true;
+    this->CopyReportedProgressToNodeRequested = true;
     return true;
   }
 
   /// Copy the last reported progress to the process information of the node.
   /// Must be called from the main thread.
-  void ApplyReportedProgress(vtkMRMLCommandLineModuleNode* node)
+  void CopyReportedProgressToNode(vtkMRMLCommandLineModuleNode* node)
   {
     ModuleProcessInformation* nodeProcessInformation = node->GetModuleDescription().GetProcessInformation();
     std::lock_guard<std::mutex> lock(this->ReportedProgressLock);
-    this->ApplyReportedProgressRequested = false;
+    this->CopyReportedProgressToNodeRequested = false;
     nodeProcessInformation->Progress = this->ReportedProgress;
     nodeProcessInformation->StageProgress = this->ReportedStageProgress;
     strncpy(nodeProcessInformation->ProgressMessage, this->ReportedProgressMessage.c_str(), sizeof(nodeProcessInformation->ProgressMessage) - 1);
@@ -253,7 +253,7 @@ private:
   float ReportedStageProgress{ 0.f };
   std::string ReportedProgressMessage;
   double ReportedElapsedTime{ 0. };
-  bool ApplyReportedProgressRequested{ false };
+  bool CopyReportedProgressToNodeRequested{ false };
 };
 vtkStandardNewMacro(vtkSlicerCLITaskState);
 
@@ -271,7 +271,7 @@ public:
     SetStatus,     ///< set Status
     SetOutputText, ///< set Text as output text
     SetErrorText,  ///< set Text as error text
-    ApplyProgress  ///< copy the last reported progress from TaskState
+    CopyProgressToNode  ///< copy the last reported progress from TaskState
   };
 
   void Execute(vtkObject* vtkNotUsed(caller), unsigned long vtkNotUsed(eid), void* vtkNotUsed(callData)) override
@@ -292,10 +292,10 @@ public:
         break;
       case SetOutputText: this->Node->SetOutputText(this->Text, false); break;
       case SetErrorText: this->Node->SetErrorText(this->Text, false); break;
-      case ApplyProgress:
+      case CopyProgressToNode:
         if (this->TaskState)
         {
-          this->TaskState->ApplyReportedProgress(this->Node);
+          this->TaskState->CopyReportedProgressToNode(this->Node);
         }
         break;
     }
@@ -644,7 +644,7 @@ public:
     if (this->State->ReportProgress())
     {
       vtkNew<vtkSlicerCLINodeUpdateCommand> command;
-      command->Action = vtkSlicerCLINodeUpdateCommand::ApplyProgress;
+      command->Action = vtkSlicerCLINodeUpdateCommand::CopyProgressToNode;
       command->Node = this->Node;
       command->TaskState = this->State;
       this->ExecuteInMainThread(command);
