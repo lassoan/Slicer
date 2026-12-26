@@ -1,3 +1,5 @@
+import re
+
 import qt
 
 import slicer
@@ -97,6 +99,7 @@ class CLIEventTestTest(ScriptedLoadableModuleTest):
         self.test_CLIStatusEventOnErrorTestAsynchronous()
         self.test_SubjectHierarchyReference()
         self.test_CLIProgressBarDetails()
+        self.test_CLIProgressBarProgress()
 
     # Testing a the status event on a normal execution
     def test_CLIStatusEventTestSynchronous(self):
@@ -272,4 +275,103 @@ class CLIEventTestTest(ScriptedLoadableModuleTest):
 
         progressBar.setCommandLineModuleNode(None)
         progressBar.deleteLater()
+        slicer.mrmlScene.RemoveNode(cliNode)
+
+    # Testing that progress, stage progress, progress message, and elapsed time of a running CLI
+    # are displayed in the progress bar
+    def test_CLIProgressBarProgress(self):
+        self.delayDisplay("Testing display of progress of a running CLI")
+
+        tempFile = qt.QTemporaryFile("CLIEventTest-outputFile-XXXXXX")
+        self.assertTrue(tempFile.open())
+
+        numberOfSteps = 10
+        parameters = {}
+        parameters["InputValue1"] = 1
+        parameters["InputValue2"] = 2
+        parameters["OperationType"] = "Addition"
+        parameters["OutputFile"] = tempFile.fileName()
+        parameters["ProgressSteps"] = numberOfSteps
+        parameters["ProgressStepDelayMs"] = 300
+
+        cliModule = slicer.modules.cli4test
+        cliNode = slicer.cli.createNode(cliModule)
+
+        progressBarWidget = slicer.qSlicerCLIProgressBar()
+        progressBarWidget.setCommandLineModuleNode(cliNode)
+        progressBar = progressBarWidget.findChild("QProgressBar", "ProgressBar")
+        stageProgressBar = progressBarWidget.findChild("QProgressBar", "StageProgressBar")
+        statusLabel = progressBarWidget.findChild("QLabel", "StatusLabel")
+
+        # Record what is displayed while the module is running
+        # (progress bar maximum is 0 while there is no progress information yet)
+        progressValues = []
+        stageProgressValues = []
+        progressMessages = []
+        elapsedTimes = []
+
+        def recordDisplayedProgress():
+            if cliNode.GetStatus() != cliNode.Running or progressBar.maximum == 0:
+                return
+            # Progress and stage progress are updated together
+            self.assertLessEqual(abs(stageProgressBar.value - progressBar.value / 2), 1)
+            if not progressValues or progressValues[-1] != progressBar.value:
+                progressValues.append(progressBar.value)
+                stageProgressValues.append(stageProgressBar.value)
+            if not progressMessages or progressMessages[-1] != stageProgressBar.format:
+                progressMessages.append(stageProgressBar.format)
+            elapsedTime = re.search(r"\(([0-9.]+)s\)", statusLabel.text)
+            if elapsedTime and (not elapsedTimes or elapsedTimes[-1] != float(elapsedTime.group(1))):
+                elapsedTimes.append(float(elapsedTime.group(1)))
+
+        slicer.cli.run(cliModule, cliNode, parameters, False)
+        timer = qt.QElapsedTimer()
+        timer.start()
+        while cliNode.IsBusy():
+            self.assertLess(timer.elapsed(), 60000, "CLI module has not completed")
+            slicer.app.processEvents()
+            recordDisplayedProgress()
+        slicer.app.processEvents()
+
+        print(f"Displayed progress values: {progressValues}")
+        print(f"Displayed stage progress values: {stageProgressValues}")
+        print(f"Displayed progress messages: {progressMessages}")
+        print(f"Displayed elapsed times: {elapsedTimes}")
+
+        self.assertEqual(cliNode.GetStatus(), cliNode.Completed)
+
+        # Progress: the module reports 10%, 20%, ... 100%. Not all values may be displayed (updates
+        # may be merged), but several of them must be, in increasing order.
+        # Displayed value may differ by 1 from the reported value due to rounding.
+        self.assertGreaterEqual(len(progressValues), 3)
+        self.assertEqual(progressValues, sorted(progressValues))
+        for progressValue in progressValues:
+            self.assertLessEqual(min(progressValue % 10, 10 - progressValue % 10), 1)
+
+        # Stage progress
+        self.assertGreaterEqual(len(stageProgressValues), 3)
+        self.assertEqual(stageProgressValues, sorted(stageProgressValues))
+
+        # Progress message
+        expectedProgressMessages = [f"Step {step} of {numberOfSteps}" for step in range(1, numberOfSteps + 1)]
+        self.assertGreaterEqual(len(progressMessages), 3)
+        for progressMessage in progressMessages:
+            self.assertIn(progressMessage, expectedProgressMessages)
+        self.assertEqual(progressMessages, sorted(progressMessages, key=expectedProgressMessages.index))
+
+        # Elapsed time is only measured if the module is executed in a separate process
+        if not cliModule.path.lower().endswith((".dll", ".so", ".dylib")):
+            self.assertGreaterEqual(len(elapsedTimes), 3)
+            self.assertEqual(elapsedTimes, sorted(elapsedTimes))
+            self.assertGreater(elapsedTimes[-1], 1.0)
+            # Elapsed time is still displayed after completion
+            self.assertIsNotNone(re.search(r"\(([0-9.]+)s\)", statusLabel.text))
+
+        # After completion, progress is complete and the status is displayed
+        self.assertEqual(progressBar.maximum, 100)
+        self.assertEqual(progressBar.value, 100)
+        self.assertIn(cliNode.GetStatusString(), statusLabel.text)
+
+        progressBarWidget.setCommandLineModuleNode(None)
+        progressBarWidget.deleteLater()
         slicer.mrmlScene.RemoveNode(cliNode)
