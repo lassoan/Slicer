@@ -1087,19 +1087,16 @@ void vtkSlicerCLIModuleLogic::Apply(vtkMRMLCommandLineModuleNode* node, bool upd
     return;
   }
 
+  // The status is set before scheduling, because the task may be executed immediately
+  // (if the application logic has no processing thread).
+  node->SetStatus(vtkMRMLCommandLineModuleNode::Scheduled);
+
   // Schedule the task. The task is not scheduled on this object but on the task runner,
   // because a scheduled task keeps a reference to the object that executes it.
-  bool ret = this->Internal->TaskRunner->Schedule(this->GetApplicationLogic(), context);
-
-  if (!ret)
+  if (!this->Internal->TaskRunner->Schedule(this->GetApplicationLogic(), context))
   {
     vtkWarningMacro(<< "Could not schedule task");
-  }
-  else
-  {
-    node->SetOutputText("", false);
-    node->SetErrorText("", false);
-    node->SetStatus(vtkMRMLCommandLineModuleNode::Scheduled);
+    node->SetStatus(vtkMRMLCommandLineModuleNode::Idle);
   }
 }
 
