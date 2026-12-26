@@ -53,7 +53,6 @@
 #include <cassert>
 #include <condition_variable>
 #include <ctime>
-#include <functional>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -176,52 +175,18 @@ protected:
 };
 
 //----------------------------------------------------------------------------
-// Calls a function in the main thread.
-//
-// To use it, set a function and pass the object to vtkSlicerApplicationLogic::RequestModified().
-// The application logic keeps a reference to the object and calls Modified() in the main thread,
-// when it processes the request. The function is only called once.
-// If the request is never processed then the function is deleted without calling it.
-class vtkSlicerCLIMainThreadCall : public vtkObject
-{
-public:
-  static vtkSlicerCLIMainThreadCall* New();
-  vtkTypeMacro(vtkSlicerCLIMainThreadCall, vtkObject);
-
-  /// Must be set before the object is passed to the application logic.
-  void SetFunction(const std::function<void()>& function) { this->Function = function; }
-
-  void Modified() override
-  {
-    if (this->Function)
-    {
-      std::function<void()> function;
-      function.swap(this->Function);
-      function();
-    }
-  }
-
-protected:
-  vtkSlicerCLIMainThreadCall() = default;
-  ~vtkSlicerCLIMainThreadCall() override = default;
-
-private:
-  vtkSlicerCLIMainThreadCall(const vtkSlicerCLIMainThreadCall&) = delete;
-  void operator=(const vtkSlicerCLIMainThreadCall&) = delete;
-
-  std::function<void()> Function;
-};
-vtkStandardNewMacro(vtkSlicerCLIMainThreadCall);
-
-//----------------------------------------------------------------------------
 // State of a task (execution of a module) that is shared between the thread that executes
 // the task and the main thread.
 //
 // The process information of the CLI node is only used in the main thread. The executing thread
 // (and the module, if it is executed in-process) uses the process information that is stored here,
 // and the progress is copied to the node in the main thread.
-struct vtkSlicerCLITaskState
+class vtkSlicerCLITaskState : public vtkObject
 {
+public:
+  static vtkSlicerCLITaskState* New();
+  vtkTypeMacro(vtkSlicerCLITaskState, vtkObject);
+
   /// Process information of this task. The address of this structure is passed to in-process modules.
   /// - Progress, StageProgress, ProgressMessage, ElapsedTime, and the progress callback are only used
   ///   by the thread that executes the task (and by the in-process module).
@@ -272,7 +237,14 @@ struct vtkSlicerCLITaskState
     nodeProcessInformation->ElapsedTime = this->ReportedElapsedTime;
   }
 
+protected:
+  vtkSlicerCLITaskState() = default;
+  ~vtkSlicerCLITaskState() override = default;
+
 private:
+  vtkSlicerCLITaskState(const vtkSlicerCLITaskState&) = delete;
+  void operator=(const vtkSlicerCLITaskState&) = delete;
+
   std::atomic<bool> AbortRequested{ false };
 
   /// Protects all the member variables below.
@@ -283,33 +255,61 @@ private:
   double ReportedElapsedTime{ 0. };
   bool ApplyReportedProgressRequested{ false };
 };
+vtkStandardNewMacro(vtkSlicerCLITaskState);
 
 //----------------------------------------------------------------------------
-// Observes a CLI node (in the main thread) and requests the task to stop when the node is cancelled.
-// The node owns the observer, therefore the observer is never deleted in another thread.
-class vtkSlicerCLITaskAbortObserver : public vtkCommand
+// Command that updates a CLI node. It is created by the thread that executes a task
+// and it is executed in the main thread (see vtkSlicerCLITaskContext::ExecuteInMainThread).
+// Modified event of the node is not invoked, it has to be requested separately.
+class vtkSlicerCLINodeUpdateCommand : public vtkCommand
 {
 public:
-  static vtkSlicerCLITaskAbortObserver* New() { return new vtkSlicerCLITaskAbortObserver; }
-  void Execute(vtkObject* caller, unsigned long vtkNotUsed(eid), void* vtkNotUsed(callData)) override
+  static vtkSlicerCLINodeUpdateCommand* New() { return new vtkSlicerCLINodeUpdateCommand; }
+
+  enum ActionType
   {
-    vtkMRMLCommandLineModuleNode* node = vtkMRMLCommandLineModuleNode::SafeDownCast(caller);
-    if (!node || !this->TaskState)
+    SetStatus,     ///< set Status
+    SetOutputText, ///< set Text as output text
+    SetErrorText,  ///< set Text as error text
+    ApplyProgress  ///< copy the last reported progress from TaskState
+  };
+
+  void Execute(vtkObject* vtkNotUsed(caller), unsigned long vtkNotUsed(eid), void* vtkNotUsed(callData)) override
+  {
+    if (!this->Node)
     {
       return;
     }
-    // Abort flag of the node is set when the status of the node is set to Cancelling
-    if (node->GetStatus() == vtkMRMLCommandLineModuleNode::Cancelling || node->GetModuleDescription().GetProcessInformation()->Abort)
+    switch (this->Action)
     {
-      this->TaskState->RequestAbort();
+      case SetStatus:
+        if (this->Node->GetStatus() == vtkMRMLCommandLineModuleNode::Cancelling && this->Status == vtkMRMLCommandLineModuleNode::Running)
+        {
+          // Cancel has been requested since the execution was started, do not hide the request
+          break;
+        }
+        this->Node->SetStatus(this->Status, false);
+        break;
+      case SetOutputText: this->Node->SetOutputText(this->Text, false); break;
+      case SetErrorText: this->Node->SetErrorText(this->Text, false); break;
+      case ApplyProgress:
+        if (this->TaskState)
+        {
+          this->TaskState->ApplyReportedProgress(this->Node);
+        }
+        break;
     }
   }
 
-  std::shared_ptr<vtkSlicerCLITaskState> TaskState;
+  ActionType Action{ SetStatus };
+  vtkSmartPointer<vtkMRMLCommandLineModuleNode> Node;
+  int Status{ vtkMRMLCommandLineModuleNode::Idle };
+  std::string Text;
+  vtkSmartPointer<vtkSlicerCLITaskState> TaskState;
 
 protected:
-  vtkSlicerCLITaskAbortObserver() = default;
-  ~vtkSlicerCLITaskAbortObserver() override = default;
+  vtkSlicerCLINodeUpdateCommand() = default;
+  ~vtkSlicerCLINodeUpdateCommand() override = default;
 };
 
 //----------------------------------------------------------------------------
@@ -321,7 +321,7 @@ protected:
 // and waits for the running ones, so that no thread uses the logic after it is deleted.
 //
 // Threads:
-// - Schedule(), Run(), AbortRunningTasks(), IsDetached(): can be called from any thread.
+// - Schedule(), Run(), AbortTasks(), AbortRunningTasks(), IsDetached(): can be called from any thread.
 // - Detach(): must be called from the thread that deletes the logic, which is expected to be
 //   the main thread (it invokes events on nodes). It must not be called from a task.
 // - Scheduled tasks are executed in the processing thread of the application logic.
@@ -335,20 +335,18 @@ public:
   static vtkSlicerCLITaskRunner* New();
   vtkTypeMacro(vtkSlicerCLITaskRunner, vtkMRMLAbstractLogic);
 
-  /// Function that executes a task. It is called in the thread that executes the task.
-  /// If the task is cancelled before it is started then the function is deleted without calling it.
-  typedef std::function<void()> TaskFunctionType;
-
   /// Schedule execution of the task in the processing thread of the application logic.
-  /// Returns false if the task could not be scheduled.
+  /// \a taskCommand executes the task: it is executed in the thread that executes the task. If the
+  /// task is cancelled before it is started then the command is deleted without executing it.
   /// \a taskState is used for requesting the task to stop.
-  bool Schedule(vtkSlicerApplicationLogic* appLogic, vtkMRMLCommandLineModuleNode* node, std::shared_ptr<vtkSlicerCLITaskState> taskState, const TaskFunctionType& taskFunction)
+  /// Returns false if the task could not be scheduled.
+  bool Schedule(vtkSlicerApplicationLogic* appLogic, vtkMRMLCommandLineModuleNode* node, vtkSlicerCLITaskState* taskState, vtkCommand* taskCommand)
   {
-    if (!appLogic || !node || !taskState)
+    if (!appLogic || !node || !taskState || !taskCommand)
     {
       return false;
     }
-    ScheduledTask* scheduledTask = nullptr;
+    Task* scheduledTask = nullptr;
     {
       std::lock_guard<std::mutex> lock(this->Lock);
       if (this->Detached)
@@ -359,7 +357,7 @@ public:
       scheduledTask = &this->ScheduledTasks.back();
       scheduledTask->Node = node;
       scheduledTask->State = taskState;
-      scheduledTask->Function = taskFunction;
+      scheduledTask->Command = taskCommand;
     }
     // Client data of the task is just a regular pointer. It identifies the task in ScheduledTasks.
     vtkNew<vtkSlicerTask> task;
@@ -367,7 +365,7 @@ public:
     task->SetTaskFunction(this, (vtkSlicerTask::TaskFunctionPointer)&vtkSlicerCLITaskRunner::RunScheduledTask, scheduledTask);
     if (!appLogic->ScheduleTask(task))
     {
-      ScheduledTask notScheduledTask;
+      Task notScheduledTask;
       this->TakeScheduledTask(scheduledTask, notScheduledTask);
       return false;
     }
@@ -376,29 +374,38 @@ public:
 
   /// Execute the task in the current thread. Returns when the task is completed.
   /// The task is not executed if Detach() has been called.
-  void Run(vtkMRMLCommandLineModuleNode* node, std::shared_ptr<vtkSlicerCLITaskState> taskState, const TaskFunctionType& taskFunction)
+  void Run(vtkMRMLCommandLineModuleNode* node, vtkSlicerCLITaskState* taskState, vtkCommand* taskCommand)
   {
-    if (!node || !taskState)
+    if (!node || !taskState || !taskCommand)
     {
       return;
     }
+    Task task;
+    task.Node = node;
+    task.State = taskState;
+    task.Command = taskCommand;
+    this->Run(task);
+  }
+
+  /// Request the tasks of the node to stop (both scheduled and running tasks).
+  /// It only sets a flag that is polled by the thread that executes the task.
+  void AbortTasks(vtkMRMLCommandLineModuleNode* node)
+  {
+    std::lock_guard<std::mutex> lock(this->Lock);
+    for (const Task& task : this->ScheduledTasks)
     {
-      std::lock_guard<std::mutex> lock(this->Lock);
-      if (this->Detached)
+      if (task.Node == node)
       {
-        // The logic is deleted, the task cannot be executed anymore.
-        return;
+        task.State->RequestAbort();
       }
-      this->RunningTasks.push_back(taskState);
     }
-    // Detach() does not return while the task is in RunningTasks, therefore the logic
-    // (that the task function uses) is valid until the task function returns.
-    taskFunction();
+    for (const Task& task : this->RunningTasks)
     {
-      std::lock_guard<std::mutex> lock(this->Lock);
-      this->RunningTasks.erase(std::find(this->RunningTasks.begin(), this->RunningTasks.end(), taskState));
+      if (task.Node == node)
+      {
+        task.State->RequestAbort();
+      }
     }
-    this->TaskCompleted.notify_all();
   }
 
   /// Request the running tasks to stop. It only sets a flag that is polled by the thread that executes the task.
@@ -416,10 +423,10 @@ public:
   }
 
   /// Cancel all the scheduled and running tasks and wait until the running tasks are stopped.
-  /// No task function is called or being executed after this method returns.
+  /// No task command is executed or being executed after this method returns.
   void Detach()
   {
-    std::list<ScheduledTask> cancelledTasks;
+    std::list<Task> cancelledTasks;
     {
       std::unique_lock<std::mutex> lock(this->Lock);
       this->Detached = true;
@@ -434,42 +441,70 @@ public:
       // Wait for the running tasks. The lock is released while waiting.
       this->TaskCompleted.wait(lock, [this] { return this->RunningTasks.empty(); });
     }
-    for (ScheduledTask& cancelledTask : cancelledTasks)
+    for (Task& cancelledTask : cancelledTasks)
     {
       cancelledTask.Node->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
     }
-    // Task functions of the cancelled tasks are deleted here (they may refer to the logic).
+    // Commands of the cancelled tasks are deleted here (they may refer to the logic).
   }
 
 protected:
   vtkSlicerCLITaskRunner() = default;
   ~vtkSlicerCLITaskRunner() override = default;
 
-  struct ScheduledTask
+  struct Task
   {
     vtkSmartPointer<vtkMRMLCommandLineModuleNode> Node;
-    std::shared_ptr<vtkSlicerCLITaskState> State;
-    TaskFunctionType Function;
+    vtkSmartPointer<vtkSlicerCLITaskState> State;
+    vtkSmartPointer<vtkCommand> Command;
   };
 
   /// Task function of the scheduled tasks. It is called in the processing thread.
   void RunScheduledTask(void* clientdata)
   {
-    ScheduledTask scheduledTask;
-    if (!this->TakeScheduledTask(reinterpret_cast<ScheduledTask*>(clientdata), scheduledTask))
+    Task scheduledTask;
+    if (!this->TakeScheduledTask(reinterpret_cast<Task*>(clientdata), scheduledTask))
     {
       // The task has been cancelled by Detach().
       return;
     }
-    this->Run(scheduledTask.Node, scheduledTask.State, scheduledTask.Function);
+    this->Run(scheduledTask);
+  }
+
+  void Run(const Task& task)
+  {
+    {
+      std::lock_guard<std::mutex> lock(this->Lock);
+      if (this->Detached)
+      {
+        // The logic is deleted, the task cannot be executed anymore.
+        return;
+      }
+      this->RunningTasks.push_back(task);
+    }
+    // Detach() does not return while the task is in RunningTasks, therefore the logic
+    // (that the task command uses) is valid until the command is executed.
+    task.Command->Execute(this, vtkCommand::NoEvent, nullptr);
+    {
+      std::lock_guard<std::mutex> lock(this->Lock);
+      for (std::vector<Task>::iterator it = this->RunningTasks.begin(); it != this->RunningTasks.end(); ++it)
+      {
+        if (it->State == task.State)
+        {
+          this->RunningTasks.erase(it);
+          break;
+        }
+      }
+    }
+    this->TaskCompleted.notify_all();
   }
 
   /// Remove a task from the scheduled tasks. Returns false if the task is not found.
   /// \a id is only used for identifying the task, it may be a dangling pointer.
-  bool TakeScheduledTask(ScheduledTask* id, ScheduledTask& scheduledTask)
+  bool TakeScheduledTask(Task* id, Task& scheduledTask)
   {
     std::lock_guard<std::mutex> lock(this->Lock);
-    for (std::list<ScheduledTask>::iterator it = this->ScheduledTasks.begin(); it != this->ScheduledTasks.end(); ++it)
+    for (std::list<Task>::iterator it = this->ScheduledTasks.begin(); it != this->ScheduledTasks.end(); ++it)
     {
       if (&(*it) == id)
       {
@@ -485,9 +520,9 @@ protected:
   void AbortRunningTasksInternal()
   {
     // The nodes are not used here, because this method may be called from any thread.
-    for (const std::shared_ptr<vtkSlicerCLITaskState>& taskState : this->RunningTasks)
+    for (const Task& task : this->RunningTasks)
     {
-      taskState->RequestAbort();
+      task.State->RequestAbort();
     }
   }
 
@@ -504,11 +539,177 @@ private:
   bool Detached{ false };
   /// Tasks that are scheduled but not started yet.
   /// A list is used because the address of the items identify the tasks.
-  std::list<ScheduledTask> ScheduledTasks;
+  std::list<Task> ScheduledTasks;
   /// Tasks that are currently being executed.
-  std::vector<std::shared_ptr<vtkSlicerCLITaskState>> RunningTasks;
+  std::vector<Task> RunningTasks;
 };
 vtkStandardNewMacro(vtkSlicerCLITaskRunner);
+
+//----------------------------------------------------------------------------
+// Everything that is needed for executing a module.
+// It is created by vtkSlicerCLIModuleLogic::PrepareTask() in the main thread and then it is used
+// by the thread that executes the task (ExecuteTask()) and finally in the main thread (FinishTask()).
+class vtkSlicerCLITaskContext : public vtkObject
+{
+public:
+  static vtkSlicerCLITaskContext* New();
+  vtkTypeMacro(vtkSlicerCLITaskContext, vtkObject);
+
+  // map to keep track of MRML Ids and filenames
+  typedef std::map<std::string, std::string> MRMLIDToFileNameMap;
+
+  vtkSmartPointer<vtkMRMLCommandLineModuleNode> Node;
+
+  // Logic that executes the task. It is only valid while the task is being executed,
+  // and in the main thread if TaskRunner is not detached.
+  vtkSlicerCLIModuleLogic* Logic{ nullptr };
+  vtkSmartPointer<vtkSlicerCLITaskRunner> TaskRunner;
+  // Only used while the task is being executed.
+  vtkSlicerApplicationLogic* ApplicationLogic{ nullptr };
+
+  // State of the task that is shared between the main thread and the thread that executes the task
+  // (progress and cancel request).
+  vtkNew<vtkSlicerCLITaskState> State;
+
+  // Type of the module: command line or shared object
+  int (*EntryPoint)(int argc, char* argv[]){ nullptr };
+  vtkSlicerCLIModuleLogic::CommandLineModuleType CommandType{ vtkSlicerCLIModuleLogic::CommandLineModule };
+
+  MRMLIDToFileNameMap NodesToReload;
+  MRMLIDToFileNameMap NodesToWrite;
+
+  // map to keep track of the MRML Ids on the main scene to the MRML
+  // Ids in the miniscene sent to the module
+  MRMLIDMap SceneToMiniSceneMap;
+
+  // Mini-scene used to communicate a subset of the main scene to the module
+  vtkNew<vtkMRMLScene> MiniScene;
+  std::string MiniSceneFilename;
+
+  // files to delete
+  std::set<std::string> FilesToDelete;
+  bool DeleteTemporaryFiles{ true };
+
+  std::vector<std::string> CommandLineAsString;
+
+  // True if the module is executed in the thread that requested the execution (the main thread).
+  // In this case the node can be modified directly during execution.
+  bool ExecuteInCallingThread{ false };
+
+  // Status of the execution. It is only used by the thread that executes the task.
+  // The status of the node is not used, because it is updated with a delay.
+  int Status{ vtkMRMLCommandLineModuleNode::Running };
+
+  //
+  // Methods that are called by the thread that executes the task.
+  // The node must not be modified in that thread, therefore all changes are requested
+  // to be performed in the main thread.
+  //
+
+  /// Execute the command in the main thread.
+  /// The application logic keeps a reference to the command until it is executed.
+  /// If the task is executed in the calling thread then the command is executed immediately.
+  void ExecuteInMainThread(vtkCommand* command)
+  {
+    if (this->ExecuteInCallingThread)
+    {
+      command->Execute(this, vtkCommand::NoEvent, nullptr);
+      return;
+    }
+    // The application logic calls Modified() of the requested object in the main thread
+    // (and it keeps a reference to the object until then).
+    vtkNew<vtkObject> trigger;
+    trigger->AddObserver(vtkCommand::ModifiedEvent, command);
+    this->ApplicationLogic->RequestModified(trigger);
+  }
+
+  /// Set status of the execution and request setting it in the node.
+  /// Modified event of the node is not requested.
+  void SetStatus(int status)
+  {
+    this->Status = status;
+    vtkNew<vtkSlicerCLINodeUpdateCommand> command;
+    command->Action = vtkSlicerCLINodeUpdateCommand::SetStatus;
+    command->Node = this->Node;
+    command->Status = status;
+    this->ExecuteInMainThread(command);
+  }
+
+  void SetOutputText(const std::string& text) { this->SetText(vtkSlicerCLINodeUpdateCommand::SetOutputText, text); }
+  void SetErrorText(const std::string& text) { this->SetText(vtkSlicerCLINodeUpdateCommand::SetErrorText, text); }
+
+  /// Request copying the progress to the node and invoking Modified event of the node.
+  void RequestNodeModified()
+  {
+    if (this->State->ReportProgress())
+    {
+      vtkNew<vtkSlicerCLINodeUpdateCommand> command;
+      command->Action = vtkSlicerCLINodeUpdateCommand::ApplyProgress;
+      command->Node = this->Node;
+      command->TaskState = this->State;
+      this->ExecuteInMainThread(command);
+    }
+    this->ApplicationLogic->RequestModified(this->Node);
+  }
+
+  /// Cancel is requested by other threads (by cancelling the node or by the logic when it is deleted)
+  /// and the request is polled by calling this method.
+  void UpdateCancelRequest()
+  {
+    if (this->State->IsAbortRequested() && this->Status == vtkMRMLCommandLineModuleNode::Running)
+    {
+      this->Status = vtkMRMLCommandLineModuleNode::Cancelling;
+    }
+  }
+
+  /// Set this object as client data of the command.
+  /// The command keeps a reference to this object.
+  void SetAsClientData(vtkCallbackCommand* command)
+  {
+    this->Register(nullptr);
+    command->SetClientData(this);
+    command->SetClientDataDeleteCallback(vtkSlicerCLITaskContext::ClientDataDeleteCallback);
+  }
+
+protected:
+  vtkSlicerCLITaskContext() = default;
+  ~vtkSlicerCLITaskContext() override
+  {
+    // Remove any remaining temporary files. At this point, these files
+    // should be the files written as inputs to the module.
+    // It is done here so that the files are deleted even if the task is cancelled before it is started.
+    if (!this->DeleteTemporaryFiles)
+    {
+      return;
+    }
+    for (const std::string& fileToDelete : this->FilesToDelete)
+    {
+      if (itksys::SystemTools::FileExists(fileToDelete.c_str()))
+      {
+        if (!itksys::SystemTools::RemoveFile(fileToDelete.c_str()))
+        {
+          vtkGenericWarningMacro("Unable to delete temporary file " << fileToDelete);
+        }
+      }
+    }
+  }
+
+  void SetText(vtkSlicerCLINodeUpdateCommand::ActionType action, const std::string& text)
+  {
+    vtkNew<vtkSlicerCLINodeUpdateCommand> command;
+    command->Action = action;
+    command->Node = this->Node;
+    command->Text = text;
+    this->ExecuteInMainThread(command);
+  }
+
+  static void ClientDataDeleteCallback(void* clientData) { static_cast<vtkSlicerCLITaskContext*>(clientData)->UnRegister(nullptr); }
+
+private:
+  vtkSlicerCLITaskContext(const vtkSlicerCLITaskContext&) = delete;
+  void operator=(const vtkSlicerCLITaskContext&) = delete;
+};
+vtkStandardNewMacro(vtkSlicerCLITaskContext);
 
 //----------------------------------------------------------------------------
 class vtkSlicerCLIModuleLogic::vtkInternal
@@ -618,80 +819,6 @@ public:
 
 //----------------------------------------------------------------------------
 vtkStandardNewMacro(vtkSlicerCLIModuleLogic);
-
-//----------------------------------------------------------------------------
-// Everything that is needed for executing a module.
-// It is created by PrepareTask() in the main thread and then it is only used
-// by the thread that executes the task (ExecuteTask()).
-struct vtkSlicerCLIModuleLogic::TaskContext
-{
-  ~TaskContext()
-  {
-    // Remove any remaining temporary files. At this point, these files
-    // should be the files written as inputs to the module.
-    // It is done here so that the files are deleted even if the task is cancelled before it is started.
-    if (!this->DeleteTemporaryFiles)
-    {
-      return;
-    }
-    for (const std::string& fileToDelete : this->FilesToDelete)
-    {
-      if (itksys::SystemTools::FileExists(fileToDelete.c_str()))
-      {
-        if (!itksys::SystemTools::RemoveFile(fileToDelete.c_str()))
-        {
-          vtkGenericWarningMacro("Unable to delete temporary file " << fileToDelete);
-        }
-      }
-    }
-  }
-
-  // map to keep track of MRML Ids and filenames
-  typedef std::map<std::string, std::string> MRMLIDToFileNameMap;
-
-  vtkSmartPointer<vtkMRMLCommandLineModuleNode> Node;
-
-  // State of the task that is shared between the main thread and the thread that executes the task
-  // (progress and cancel request).
-  std::shared_ptr<vtkSlicerCLITaskState> State{ std::make_shared<vtkSlicerCLITaskState>() };
-
-  // Observer of the node that forwards the cancel request to the task
-  unsigned long AbortObserverTag{ 0 };
-  // Must be called in the main thread.
-  void StopObservingNode()
-  {
-    if (this->AbortObserverTag != 0)
-    {
-      this->Node->RemoveObserver(this->AbortObserverTag);
-      this->AbortObserverTag = 0;
-    }
-  }
-
-  // Type of the module: command line or shared object
-  int (*EntryPoint)(int argc, char* argv[]){ nullptr };
-  CommandLineModuleType CommandType{ CommandLineModule };
-
-  MRMLIDToFileNameMap NodesToReload;
-  MRMLIDToFileNameMap NodesToWrite;
-
-  // map to keep track of the MRML Ids on the main scene to the MRML
-  // Ids in the miniscene sent to the module
-  MRMLIDMap SceneToMiniSceneMap;
-
-  // Mini-scene used to communicate a subset of the main scene to the module
-  vtkNew<vtkMRMLScene> MiniScene;
-  std::string MiniSceneFilename;
-
-  // files to delete
-  std::set<std::string> FilesToDelete;
-  bool DeleteTemporaryFiles{ true };
-
-  std::vector<std::string> CommandLineAsString;
-
-  // True if the module is executed in the thread that requested the execution (the main thread).
-  // In this case the node can be modified directly during execution.
-  bool ExecuteInCallingThread{ false };
-};
 
 //----------------------------------------------------------------------------
 vtkSlicerCLIModuleLogic::vtkSlicerCLIModuleLogic()
@@ -1077,15 +1204,17 @@ void vtkSlicerCLIModuleLogic::ApplyAndWait(vtkMRMLCommandLineModuleNode* node, b
   // Just execute and wait.
   node->SetAttribute("UpdateDisplay", updateDisplay ? "true" : "false");
 
-  std::shared_ptr<TaskContext> context = this->PrepareTask(node);
+  vtkSmartPointer<vtkSlicerCLITaskContext> context = this->PrepareTask(node);
   if (context)
   {
     context->ExecuteInCallingThread = true;
-    this->Internal->TaskRunner->Run(node, context->State, [this, context]() { this->ExecuteTask(context.get()); });
-    context->StopObservingNode();
-    this->FinishTask(context.get());
+    vtkNew<vtkCallbackCommand> executeTaskCommand;
+    executeTaskCommand->SetCallback(vtkSlicerCLIModuleLogic::ExecuteTaskCallback);
+    executeTaskCommand->SetClientData(context.GetPointer());
+    this->Internal->TaskRunner->Run(node, context->State, executeTaskCommand);
+    this->FinishTask(context);
     // Remove temporary files
-    context.reset();
+    context = nullptr;
   }
 
   while (this->GetApplicationLogic()->GetReadDataQueueSize())
@@ -1109,7 +1238,7 @@ void vtkSlicerCLIModuleLogic::Apply(vtkMRMLCommandLineModuleNode* node, bool upd
 
   // Prepare execution of the module (write input data to files, etc.). It is done here, in the main thread,
   // because it uses the scene and nodes that must not be accessed while they may be modified.
-  std::shared_ptr<TaskContext> context = this->PrepareTask(node);
+  vtkSmartPointer<vtkSlicerCLITaskContext> context = this->PrepareTask(node);
   if (!context)
   {
     // The error is already reported and the node status is updated
@@ -1118,34 +1247,14 @@ void vtkSlicerCLIModuleLogic::Apply(vtkMRMLCommandLineModuleNode* node, bool upd
 
   // Schedule the task. The task is not scheduled on this object but on the task runner,
   // because a scheduled task keeps a reference to the object that executes it.
-  vtkSlicerCLITaskRunner* taskRunner = this->Internal->TaskRunner;
-  bool ret = taskRunner->Schedule(this->GetApplicationLogic(), node, context->State, [this, context, taskRunner]() {
-    // This function is called in the processing thread. This logic is valid until the function returns.
-    this->ExecuteTask(context.get());
-
-    // Load the results in the main thread
-    vtkNew<vtkSlicerCLIMainThreadCall> finishTask;
-    vtkSmartPointer<vtkSlicerCLITaskRunner> taskRunnerReference = taskRunner;
-    finishTask->SetFunction([this, context, taskRunnerReference]() {
-      // This function is called in the main thread, some time after execution of the module is completed.
-      // This logic may have been deleted since then (in the main thread).
-      context->StopObservingNode();
-      if (taskRunnerReference->IsDetached())
-      {
-        if (context->Node->IsBusy())
-        {
-          context->Node->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
-        }
-        return;
-      }
-      this->FinishTask(context.get());
-    });
-    this->GetApplicationLogic()->RequestModified(finishTask);
-  });
+  // The command is executed in the processing thread.
+  vtkNew<vtkCallbackCommand> executeTaskCommand;
+  executeTaskCommand->SetCallback(vtkSlicerCLIModuleLogic::ExecuteTaskCallback);
+  context->SetAsClientData(executeTaskCommand);
+  bool ret = this->Internal->TaskRunner->Schedule(this->GetApplicationLogic(), node, context->State, executeTaskCommand);
 
   if (!ret)
   {
-    context->StopObservingNode();
     vtkWarningMacro(<< "Could not schedule task");
   }
   else
@@ -1154,6 +1263,42 @@ void vtkSlicerCLIModuleLogic::Apply(vtkMRMLCommandLineModuleNode* node, bool upd
     node->SetErrorText("", false);
     node->SetStatus(vtkMRMLCommandLineModuleNode::Scheduled);
   }
+}
+
+//----------------------------------------------------------------------------
+void vtkSlicerCLIModuleLogic::ExecuteTaskCallback(vtkObject* vtkNotUsed(caller), unsigned long vtkNotUsed(eid), void* clientData, void* vtkNotUsed(callData))
+{
+  // This function is called in the thread that executes the task (by the task runner).
+  // The logic is valid until this function returns.
+  vtkSlicerCLITaskContext* context = static_cast<vtkSlicerCLITaskContext*>(clientData);
+  context->Logic->ExecuteTask(context);
+  if (context->ExecuteInCallingThread)
+  {
+    // The caller finishes the task
+    return;
+  }
+  // Load the results in the main thread
+  vtkNew<vtkCallbackCommand> finishTaskCommand;
+  finishTaskCommand->SetCallback(vtkSlicerCLIModuleLogic::FinishTaskCallback);
+  context->SetAsClientData(finishTaskCommand);
+  context->ExecuteInMainThread(finishTaskCommand);
+}
+
+//----------------------------------------------------------------------------
+void vtkSlicerCLIModuleLogic::FinishTaskCallback(vtkObject* vtkNotUsed(caller), unsigned long vtkNotUsed(eid), void* clientData, void* vtkNotUsed(callData))
+{
+  // This function is called in the main thread, some time after execution of the module is completed.
+  // The logic may have been deleted since then (in the main thread).
+  vtkSlicerCLITaskContext* context = static_cast<vtkSlicerCLITaskContext*>(clientData);
+  if (context->TaskRunner->IsDetached())
+  {
+    if (context->Node->IsBusy())
+    {
+      context->Node->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
+    }
+    return;
+  }
+  context->Logic->FinishTask(context);
 }
 
 //----------------------------------------------------------------------------
@@ -1237,7 +1382,7 @@ void vtkSlicerCLIModuleLogic::SetMRMLApplicationLogic(vtkMRMLApplicationLogic* l
 // It may take a long time to complete (if large data sets are written to file).
 //
 // Returns nullptr if the module cannot be executed. In this case the status of the node is updated.
-std::shared_ptr<vtkSlicerCLIModuleLogic::TaskContext> vtkSlicerCLIModuleLogic::PrepareTask(vtkMRMLCommandLineModuleNode* node0)
+vtkSmartPointer<vtkSlicerCLITaskContext> vtkSlicerCLIModuleLogic::PrepareTask(vtkMRMLCommandLineModuleNode* node0)
 {
   // check if MRML node is present
   if (node0 == nullptr)
@@ -1246,8 +1391,11 @@ std::shared_ptr<vtkSlicerCLIModuleLogic::TaskContext> vtkSlicerCLIModuleLogic::P
     return nullptr;
   }
 
-  std::shared_ptr<TaskContext> context = std::make_shared<TaskContext>();
+  vtkSmartPointer<vtkSlicerCLITaskContext> context = vtkSmartPointer<vtkSlicerCLITaskContext>::New();
   context->Node = node0;
+  context->Logic = this;
+  context->TaskRunner = this->Internal->TaskRunner;
+  context->ApplicationLogic = this->GetApplicationLogic();
 
   // Determine the type of the module: command line or shared object
   int (*&entryPoint)(int argc, char* argv[]) = context->EntryPoint;
@@ -1284,7 +1432,7 @@ std::shared_ptr<vtkSlicerCLIModuleLogic::TaskContext> vtkSlicerCLIModuleLogic::P
   vtkInfoMacro("ModuleType: " << node0->GetModuleDescription().GetType());
 
   // map to keep track of MRML Ids and filenames
-  typedef TaskContext::MRMLIDToFileNameMap MRMLIDToFileNameMap;
+  typedef vtkSlicerCLITaskContext::MRMLIDToFileNameMap MRMLIDToFileNameMap;
   MRMLIDToFileNameMap& nodesToReload = context->NodesToReload;
   MRMLIDToFileNameMap& nodesToWrite = context->NodesToWrite;
 
@@ -2096,11 +2244,6 @@ std::shared_ptr<vtkSlicerCLIModuleLogic::TaskContext> vtkSlicerCLIModuleLogic::P
   node0->SetOutputText("", false);
   node0->SetErrorText("", false);
 
-  // Forward the cancel request to the task: the task is requested to stop when the node is cancelled.
-  vtkNew<vtkSlicerCLITaskAbortObserver> abortObserver;
-  abortObserver->TaskState = context->State;
-  context->AbortObserverTag = node0->AddObserver(vtkCommand::ModifiedEvent, abortObserver);
-
   return context;
 }
 
@@ -2114,7 +2257,7 @@ std::shared_ptr<vtkSlicerCLIModuleLogic::TaskContext> vtkSlicerCLIModuleLogic::P
 // Modified() can update the GUI, the ExecuteTask must be careful not to
 // modify a MRML node.
 //
-void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
+void vtkSlicerCLIModuleLogic::ExecuteTask(vtkSlicerCLITaskContext* context)
 {
   vtkMRMLCommandLineModuleNode* node0 = context->Node;
   int (*entryPoint)(int argc, char* argv[]) = context->EntryPoint;
@@ -2122,68 +2265,27 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
   std::vector<std::string>& commandLineAsString = context->CommandLineAsString;
 
   // This method may be executed in a thread other than the main thread, therefore it must not modify the node.
-  // All changes of the node are requested to be performed in the main thread.
+  // All changes of the node are requested to be performed in the main thread, by calling methods of the context.
   // If the module is executed in the calling thread (see ApplyAndWait) then the changes are made immediately.
-  vtkSmartPointer<vtkMRMLCommandLineModuleNode> node = context->Node;
-  auto callInMainThread = [this, context](const std::function<void()>& function) {
-    if (context->ExecuteInCallingThread)
-    {
-      function();
-      return;
-    }
-    vtkNew<vtkSlicerCLIMainThreadCall> call;
-    call->SetFunction(function);
-    this->GetApplicationLogic()->RequestModified(call);
-  };
-  // Status of the execution. The status of the node is not used, because it is updated with a delay.
-  int status = vtkMRMLCommandLineModuleNode::Running;
-  auto setStatus = [&status, node, &callInMainThread](int newStatus) {
-    status = newStatus;
-    callInMainThread([node, newStatus]() {
-      if (node->GetStatus() == vtkMRMLCommandLineModuleNode::Cancelling && newStatus == vtkMRMLCommandLineModuleNode::Running)
-      {
-        // Cancel has been requested since the execution was started, do not hide the request
-        return;
-      }
-      // Modified event is invoked when the application logic processes the RequestModified request
-      node->SetStatus(newStatus, false);
-    });
-  };
-  auto setOutputText = [node, &callInMainThread](const std::string& text) { callInMainThread([node, text]() { node->SetOutputText(text, false); }); };
-  auto setErrorText = [node, &callInMainThread](const std::string& text) { callInMainThread([node, text]() { node->SetErrorText(text, false); }); };
+
   // Process information of the task. The process information of the node is only used in the main thread:
   // the progress is copied to the node in the main thread before each Modified event of the node.
-  std::shared_ptr<vtkSlicerCLITaskState> taskState = context->State;
+  vtkSlicerCLITaskState* taskState = context->State;
   ModuleProcessInformation* processInformation = &taskState->ProcessInformation;
-  std::function<void()> requestNodeModified = [this, node, taskState, &callInMainThread]() {
-    if (taskState->ReportProgress())
-    {
-      callInMainThread([node, taskState]() { taskState->ApplyReportedProgress(node); });
-    }
-    this->GetApplicationLogic()->RequestModified(node);
-  };
-  // Cancel is requested by other threads (by cancelling the node or by this logic when it is deleted)
-  // and the request is polled here.
-  auto updateCancelRequest = [&status, taskState]() {
-    if (taskState->IsAbortRequested() && status == vtkMRMLCommandLineModuleNode::Running)
-    {
-      status = vtkMRMLCommandLineModuleNode::Cancelling;
-    }
-  };
 
   // Check to see if this node/task has been cancelled
   if (taskState->IsAbortRequested())
   {
-    setOutputText("");
-    setErrorText("");
-    setStatus(vtkMRMLCommandLineModuleNode::Cancelled);
-    requestNodeModified();
+    context->SetOutputText("");
+    context->SetErrorText("");
+    context->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
+    context->RequestNodeModified();
     return;
   }
 
   // Set the callback for progress.  This will only be used for the
   // scope of this function. It is called by in-process modules, in this thread.
-  processInformation->SetProgressCallback(vtkSlicerCLIModuleLogic::ProgressCallback, &requestNodeModified);
+  processInformation->SetProgressCallback(vtkSlicerCLIModuleLogic::ProgressCallback, context);
 
   // Start rescheduling the output nodes events (events that are invoked in this thread).
   if (commandType == SharedObjectModule)
@@ -2214,10 +2316,10 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
   //
   //
   // The process information, the output text, and the error text were reset in PrepareTask()
-  setStatus(vtkMRMLCommandLineModuleNode::Running);
-  updateCancelRequest();
+  context->SetStatus(vtkMRMLCommandLineModuleNode::Running);
+  context->UpdateCancelRequest();
 
-  requestNodeModified();
+  context->RequestNodeModified();
   if (commandType == CommandLineModule)
   {
     // Run as a command line module
@@ -2282,19 +2384,19 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
       // increment the elapsed time
       bool enableUpdateOutputDuringExecution = node0->IsContinuousOutputUpdate();
       processInformation->ElapsedTime += (timeoutlimit - timeout);
-      requestNodeModified();
+      context->RequestNodeModified();
 
       // reset the timeout value
       timeout = timeoutlimit;
 
       // Check to see if the plugin was cancelled
-      updateCancelRequest();
+      context->UpdateCancelRequest();
       if (taskState->IsAbortRequested())
       {
         itksysProcess_Kill(process);
         processInformation->Progress = 0;
         processInformation->StageProgress = 0;
-        requestNodeModified();
+        context->RequestNodeModified();
         break;
       }
 
@@ -2362,11 +2464,11 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
           {
             vtkSlicerCLIModuleLogic::RemoveProgressInfoFromProcessOutput(stdoutNewContent);
             stdoutbufferWithoutProgressInfo.append(stdoutNewContent);
-            setOutputText(stdoutbufferWithoutProgressInfo);
+            context->SetOutputText(stdoutbufferWithoutProgressInfo);
           }
           if (foundTag || enableUpdateOutputDuringExecution)
           {
-            requestNodeModified();
+            context->RequestNodeModified();
           }
         }
         else if (pipe == itksysProcess_Pipe_STDERR)
@@ -2374,8 +2476,8 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
           stderrbuffer = stderrbuffer.append(tbuffer, length);
           if (enableUpdateOutputDuringExecution)
           {
-            setErrorText(stderrbuffer);
-            requestNodeModified();
+            context->SetErrorText(stderrbuffer);
+            context->RequestNodeModified();
           }
         }
       }
@@ -2387,19 +2489,19 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
     {
       vtkInfoMacro(<< node0->GetModuleDescription().GetTitle() << " standard output:\n\n" << stdoutbuffer);
     }
-    setOutputText(stdoutbuffer);
+    context->SetOutputText(stdoutbuffer);
 
     if (stderrbuffer.size() > 0)
     {
       vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " standard error:\n\n" << stderrbuffer);
     }
-    setErrorText(stderrbuffer);
+    context->SetErrorText(stderrbuffer);
 
     // check the exit state / error state of the process
-    if (status == vtkMRMLCommandLineModuleNode::Cancelling)
+    if (context->Status == vtkMRMLCommandLineModuleNode::Cancelling)
     {
-      setStatus(vtkMRMLCommandLineModuleNode::Cancelled);
-      requestNodeModified();
+      context->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
+      context->RequestNodeModified();
     }
     else
     {
@@ -2416,22 +2518,22 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
         else
         {
           vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " completed with errors");
-          setStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
-          requestNodeModified();
+          context->SetStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
+          context->RequestNodeModified();
         }
       }
       else if (result == itksysProcess_State_Expired)
       {
         vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " timed out");
-        setStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
-        requestNodeModified();
+        context->SetStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
+        context->RequestNodeModified();
       }
       else if (result == itksysProcess_State_Killed)
       {
         // The process was killed by KillProcesses()
         vtkInfoMacro(<< node0->GetModuleDescription().GetTitle() << " was killed");
-        setStatus(vtkMRMLCommandLineModuleNode::Cancelled);
-        requestNodeModified();
+        context->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
+        context->RequestNodeModified();
       }
       else
       {
@@ -2460,8 +2562,8 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
           message = information.str();
         }
         vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " " << message);
-        setStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
-        requestNodeModified();
+        context->SetStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
+        context->RequestNodeModified();
       }
     }
 
@@ -2499,12 +2601,12 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
       {
         vtkInfoMacro(<< node0->GetModuleDescription().GetTitle() + " standard output:\n\n" + coutstringstream.str());
       }
-      setOutputText(coutstringstream.str());
+      context->SetOutputText(coutstringstream.str());
       if (cerrstringstream.str().size() > 0)
       {
         vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() + " standard error:\n\n" + cerrstringstream.str());
       }
-      setErrorText(cerrstringstream.str());
+      context->SetErrorText(cerrstringstream.str());
 
       if (this->Internal->RedirectModuleStreams)
       {
@@ -2515,15 +2617,15 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
     }
     catch (itk::ExceptionObject& exc)
     {
-      if (status == vtkMRMLCommandLineModuleNode::Cancelling)
+      if (context->Status == vtkMRMLCommandLineModuleNode::Cancelling)
       {
         vtkInfoMacro(<< node0->GetModuleDescription().GetTitle() << " cancelled.");
       }
       else
       {
         vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " terminated with an exception: " << exc);
-        setStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
-        requestNodeModified();
+        context->SetStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
+        context->RequestNodeModified();
       }
 
       std::cout.rdbuf(origcoutrdbuf);
@@ -2532,42 +2634,42 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
     catch (...)
     {
       vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " terminated with an unknown exception.");
-      setStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
-      requestNodeModified();
+      context->SetStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
+      context->RequestNodeModified();
 
       std::cout.rdbuf(origcoutrdbuf);
       std::cerr.rdbuf(origcerrrdbuf);
     }
-    if (status == vtkMRMLCommandLineModuleNode::Cancelling)
+    if (context->Status == vtkMRMLCommandLineModuleNode::Cancelling)
     {
-      setStatus(vtkMRMLCommandLineModuleNode::Cancelled);
-      requestNodeModified();
+      context->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
+      context->RequestNodeModified();
     }
     // Check the return status of the module
     if (returnValue)
     {
       vtkErrorMacro(<< node0->GetModuleDescription().GetTitle() << " returned " << returnValue << " which probably indicates an error.");
-      setStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
-      requestNodeModified();
+      context->SetStatus(vtkMRMLCommandLineModuleNode::CompletedWithErrors);
+      context->RequestNodeModified();
       std::cout.rdbuf(origcoutrdbuf);
       std::cerr.rdbuf(origcerrrdbuf);
     }
   }
 
   // Do not load the results if cancel was requested
-  updateCancelRequest();
+  context->UpdateCancelRequest();
 
-  if (status == vtkMRMLCommandLineModuleNode::Cancelling)
+  if (context->Status == vtkMRMLCommandLineModuleNode::Cancelling)
   {
-    setStatus(vtkMRMLCommandLineModuleNode::Cancelled);
-    requestNodeModified();
+    context->SetStatus(vtkMRMLCommandLineModuleNode::Cancelled);
+    context->RequestNodeModified();
   }
   // If the module was executed successfully then the status remains Running until FinishTask() is called.
 
   // reset the progress to zero
   processInformation->Progress = 0;
   processInformation->StageProgress = 0;
-  requestNodeModified();
+  context->RequestNodeModified();
   processInformation->SetProgressCallback(nullptr, nullptr);
 
   // Stop rescheduling the output nodes events.
@@ -2590,11 +2692,11 @@ void vtkSlicerCLIModuleLogic::ExecuteTask(TaskContext* context)
 // This method must be called in the main thread (because it uses the scene and the nodes),
 // after ExecuteTask() is completed.
 //
-void vtkSlicerCLIModuleLogic::FinishTask(TaskContext* context)
+void vtkSlicerCLIModuleLogic::FinishTask(vtkSlicerCLITaskContext* context)
 {
   vtkMRMLCommandLineModuleNode* node0 = context->Node;
   CommandLineModuleType commandType = context->CommandType;
-  typedef TaskContext::MRMLIDToFileNameMap MRMLIDToFileNameMap;
+  typedef vtkSlicerCLITaskContext::MRMLIDToFileNameMap MRMLIDToFileNameMap;
   MRMLIDToFileNameMap& nodesToReload = context->NodesToReload;
   MRMLIDMap& sceneToMiniSceneMap = context->SceneToMiniSceneMap;
   vtkNew<vtkMRMLScene>& miniscene = context->MiniScene;
@@ -2845,8 +2947,8 @@ void vtkSlicerCLIModuleLogic::ProgressCallback(void* who)
   // The shared object plugin modifies fields in the process information of the task directly.
   // This function is called in the thread that executes the module. It requests copying
   // the progress to the node and invoking the Modified event of the node in the main thread.
-  std::function<void()>* requestNodeModified = reinterpret_cast<std::function<void()>*>(who);
-  (*requestNodeModified)();
+  vtkSlicerCLITaskContext* context = reinterpret_cast<vtkSlicerCLITaskContext*>(who);
+  context->RequestNodeModified();
 }
 
 //-----------------------------------------------------------------------------
@@ -2995,6 +3097,11 @@ void vtkSlicerCLIModuleLogic::ProcessMRMLNodesEvents(vtkObject* caller, unsigned
   assert(node);
   // Observe only the CLI of the logic.
   vtkMRMLCommandLineModuleNode* cliNode = vtkMRMLCommandLineModuleNode::SafeDownCast(node);
+  if (cliNode && event == vtkCommand::ModifiedEvent && cliNode->GetStatus() == vtkMRMLCommandLineModuleNode::Cancelling)
+  {
+    // The node is cancelled: request its tasks to stop.
+    this->Internal->TaskRunner->AbortTasks(cliNode);
+  }
   if (cliNode && //
       cliNode->GetModuleTitle() == this->Internal->DefaultModuleDescription.GetTitle())
   {

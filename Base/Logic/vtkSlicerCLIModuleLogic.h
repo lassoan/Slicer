@@ -25,9 +25,12 @@ class ModuleParameter;
 #include "vtkMRMLScene.h"
 class vtkMRMLModelHierarchyNode;
 class MRMLIDMap;
+class vtkSlicerCLITaskContext;
+
+// VTK includes
+#include <vtkSmartPointer.h>
 
 // STL includes
-#include <memory>
 #include <string>
 
 #include "vtkSlicerBaseLogic.h"
@@ -147,21 +150,25 @@ protected:
   std::string ConstructTemporarySceneFileName(vtkMRMLScene* scene);
   std::string FindHiddenNodeID(const ModuleDescription& d, const ModuleParameter& p);
 
-  // The method that runs the command line module
-  struct TaskContext;
-
   /// Prepare execution of the module: write the input data to files and build the command line.
   /// It must be called in the main thread, because it uses the scene and the nodes.
   /// Returns nullptr if the module cannot be executed.
-  std::shared_ptr<TaskContext> PrepareTask(vtkMRMLCommandLineModuleNode* node);
+  vtkSmartPointer<vtkSlicerCLITaskContext> PrepareTask(vtkMRMLCommandLineModuleNode* node);
 
   /// Execute the module using the context that was created by PrepareTask().
   /// It may be called in any thread.
-  void ExecuteTask(TaskContext* context);
+  void ExecuteTask(vtkSlicerCLITaskContext* context);
 
   /// Request loading of the results of the module into the scene.
   /// It must be called in the main thread, after ExecuteTask() is completed.
-  void FinishTask(TaskContext* context);
+  void FinishTask(vtkSlicerCLITaskContext* context);
+
+  /// Callback that executes a task (see ExecuteTask). Client data is the context of the task.
+  /// If the task is not executed in the calling thread then it requests FinishTaskCallback to be called in the main thread.
+  static void ExecuteTaskCallback(vtkObject* caller, unsigned long eid, void* clientData, void* callData);
+
+  /// Callback that finishes a task in the main thread (see FinishTask). Client data is the context of the task.
+  static void FinishTaskCallback(vtkObject* caller, unsigned long eid, void* clientData, void* callData);
 
   // Communicate progress back to the node
   static void ProgressCallback(void*);
