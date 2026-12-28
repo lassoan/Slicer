@@ -26,15 +26,19 @@
 
 #include "vtkSlicerSegmentationsModuleMRMLDisplayableManagerExport.h"
 
+class vtkMRMLAbstractViewNode;
 class vtkMRMLSegmentationDisplayNode;
 class vtkStringArray;
 class vtkDoubleArray;
 
-/// \brief Displayable manager for showing segmentations in slice (2D) views.
+/// \brief Provides information about segmentations that are displayed in a slice (2D) view.
 ///
-/// Displays segmentations in slice viewers as labelmaps or contour lines
+/// Segmentations are displayed by vtkMRMLSegmentationDisplayPipeline2D pipelines, which are managed by the layer
+/// displayable manager. This class provides access to the displayed segments at a position, and it stores
+/// which segments are displayed by a custom renderer in the view.
 ///
-class VTK_SLICER_SEGMENTATIONS_MODULE_MRMLDISPLAYABLEMANAGER_EXPORT vtkMRMLSegmentationsDisplayableManager2D : public vtkMRMLAbstractSliceViewDisplayableManager
+class VTK_SLICER_SEGMENTATIONS_MODULE_MRMLDISPLAYABLEMANAGER_EXPORT vtkMRMLSegmentationsDisplayableManager2D
+  : public vtkMRMLAbstractSliceViewDisplayableManager
 {
 
 public:
@@ -48,7 +52,10 @@ public:
 
   /// Get list of segments visible at selected display position.
   /// segmentValues is optional, if not nullptr then it returns value for each segment for fractional representations
-  virtual void GetVisibleSegmentsForPosition(double ras[3], vtkMRMLSegmentationDisplayNode* displayNode, vtkStringArray* segmentIDs, vtkDoubleArray* segmentValues = nullptr);
+  virtual void GetVisibleSegmentsForPosition(double ras[3],
+                                             vtkMRMLSegmentationDisplayNode* displayNode,
+                                             vtkStringArray* segmentIDs,
+                                             vtkDoubleArray* segmentValues = nullptr);
 
   /// Specify that a segment is temporarily displayed with a custom renderer, so that this displayable manager should not display it.
   /// Only one custom renderer can be added for a specific segment for each segmentation display node.
@@ -77,22 +84,9 @@ public:
   std::string GetCustomSegmentRendererSegmentID(int index);
   // @}
 
-protected:
-  void UnobserveMRMLScene() override;
-  void OnMRMLSceneNodeAdded(vtkMRMLNode* node) override;
-  void OnMRMLSceneNodeRemoved(vtkMRMLNode* node) override;
-  void ProcessMRMLNodesEvents(vtkObject* caller, unsigned long event, void* callData) override;
-
-  /// Update Actors based on transforms in the scene
-  void UpdateFromMRML() override;
-
-  void OnMRMLSceneStartClose() override;
-  void OnMRMLSceneEndClose() override;
-
-  void OnMRMLSceneEndBatchProcess() override;
-
-  /// Initialize the displayable manager based on its associated vtkMRMLSliceNode
-  void Create() override;
+  /// Get the segmentations displayable manager of a slice view.
+  /// \return nullptr if no displayable manager is found for the view node.
+  static vtkMRMLSegmentationsDisplayableManager2D* GetDisplayableManagerForViewNode(vtkMRMLAbstractViewNode* viewNode);
 
 protected:
   vtkMRMLSegmentationsDisplayableManager2D();

@@ -26,14 +26,13 @@
 
 #include "vtkSlicerSegmentationsModuleMRMLDisplayableManagerExport.h"
 
-/// \brief Display segmentations in 3D views
+/// \brief Finds the segment that is displayed at a position in a 3D view.
 ///
-/// Displays poly data representations of segmentations in 3D viewers
-/// If source representation is a poly data then show source representation.
-/// Otherwise show first poly data representation if any.
-/// Otherwise try converting to closed surface representation
+/// Segmentations are displayed by vtkMRMLSegmentationDisplayPipeline3D pipelines, which are managed by the layer
+/// displayable manager.
 ///
-class VTK_SLICER_SEGMENTATIONS_MODULE_MRMLDISPLAYABLEMANAGER_EXPORT vtkMRMLSegmentationsDisplayableManager3D : public vtkMRMLAbstractThreeDViewDisplayableManager
+class VTK_SLICER_SEGMENTATIONS_MODULE_MRMLDISPLAYABLEMANAGER_EXPORT vtkMRMLSegmentationsDisplayableManager3D
+  : public vtkMRMLAbstractThreeDViewDisplayableManager
 {
 public:
   static vtkMRMLSegmentationsDisplayableManager3D* New();
@@ -53,22 +52,6 @@ public:
 protected:
   vtkMRMLSegmentationsDisplayableManager3D();
   ~vtkMRMLSegmentationsDisplayableManager3D() override;
-
-  void UnobserveMRMLScene() override;
-  void OnMRMLSceneNodeAdded(vtkMRMLNode* node) override;
-  void OnMRMLSceneNodeRemoved(vtkMRMLNode* node) override;
-  void ProcessMRMLNodesEvents(vtkObject* caller, unsigned long event, void* callData) override;
-
-  /// Update actors based on segmentations in the scene
-  void UpdateFromMRML() override;
-
-  void OnMRMLSceneStartClose() override;
-  void OnMRMLSceneEndClose() override;
-
-  void OnMRMLSceneEndBatchProcess() override;
-
-  /// Initialize the displayable manager
-  void Create() override;
 
 private:
   vtkMRMLSegmentationsDisplayableManager3D(const vtkMRMLSegmentationsDisplayableManager3D&) = delete;

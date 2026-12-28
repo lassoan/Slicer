@@ -24,6 +24,12 @@ SlicerConfigureDisplayableManagerObjectFactory(
 set(${KIT}_SRCS
   ${displayable_manager_instantiator_SRCS}
   ${displayable_manager_SRCS}
+  vtkMRMLSegmentationDisplayPipeline.cxx
+  vtkMRMLSegmentationDisplayPipeline.h
+  vtkMRMLSegmentationDisplayPipeline2D.cxx
+  vtkMRMLSegmentationDisplayPipeline2D.h
+  vtkMRMLSegmentationDisplayPipeline3D.cxx
+  vtkMRMLSegmentationDisplayPipeline3D.h
   vtkSegmentationLabelmapSurfaceMapper.cxx
   vtkSegmentationLabelmapSurfaceMapper.h
   )
@@ -31,6 +37,7 @@ set(${KIT}_SRCS
 set(${KIT}_TARGET_LIBRARIES
   ${MRML_LIBRARIES}
   vtkSlicerSegmentationsModuleMRML
+  vtkSlicerLayerDMModuleMRMLDisplayableManager
   )
 
 #-----------------------------------------------------------------------------

@@ -27,6 +27,13 @@
 #include "vtkSlicerSegmentationsModuleLogic.h"
 #include "vtkMRMLSegmentationsDisplayableManager3D.h"
 #include "vtkMRMLSegmentationsDisplayableManager2D.h"
+#include "vtkMRMLSegmentationDisplayPipeline2D.h"
+#include "vtkMRMLSegmentationDisplayPipeline3D.h"
+
+// LayerDM includes
+#include <vtkMRMLLayerDMPipelineCreateHelper.h>
+#include <vtkMRMLLayerDMPipelineCreator.h>
+#include <vtkMRMLLayerDMPipelineFactory.h>
 
 // Segment editor effects includes
 #include "qSlicerSegmentEditorEffectFactory.h"
@@ -50,6 +57,9 @@
 
 // MRML includes
 #include <vtkMRMLScene.h>
+#include <vtkMRMLSegmentationDisplayNode.h>
+#include <vtkMRMLSliceNode.h>
+#include <vtkMRMLViewNode.h>
 
 // Slicer Logic includes
 #include <vtkSlicerApplicationLogic.h>
@@ -135,7 +145,7 @@ QStringList qSlicerSegmentationsModule::contributors() const
 //-----------------------------------------------------------------------------
 QStringList qSlicerSegmentationsModule::dependencies() const
 {
-  return QStringList() << "Terminologies";
+  return QStringList() << "Terminologies" << "LayerDM";
 }
 
 //-----------------------------------------------------------------------------
@@ -209,6 +219,18 @@ void qSlicerSegmentationsModule::setup()
   vtkMRMLThreeDViewDisplayableManagerFactory::GetInstance()->RegisterDisplayableManager("vtkMRMLSegmentationsDisplayableManager3D");
   vtkMRMLSliceViewDisplayableManagerFactory::GetInstance()->RegisterDisplayableManager("vtkMRMLSegmentationsDisplayableManager2D");
 
+  // Segmentations are displayed by pipelines of the layer displayable manager
+  static vtkSmartPointer<vtkMRMLLayerDMPipelineCreator> pipelineCreator;
+  if (!pipelineCreator)
+  {
+    pipelineCreator = vtkMRMLLayerDMPipelineFactory::GetInstance()->AddPipelineCreator(
+      [](vtkMRMLAbstractViewNode* viewNode, vtkMRMLNode* node)
+      {
+        return layer_dm::TryCreate<vtkMRMLSliceNode, vtkMRMLSegmentationDisplayNode, vtkMRMLSegmentationDisplayPipeline2D, //
+                                   vtkMRMLViewNode, vtkMRMLSegmentationDisplayNode, vtkMRMLSegmentationDisplayPipeline3D>(viewNode, node);
+      });
+  }
+
   // Register default segment editor effects
   // C++ effects
   qSlicerSegmentEditorEffectFactory::instance()->registerEffect(new qSlicerSegmentEditorPaintEffect());
@@ -272,7 +294,10 @@ void qSlicerSegmentationsModule::onNodeAdded(vtkObject* sceneObject, vtkObject* 
   vtkMRMLSubjectHierarchyNode* subjectHierarchyNode = vtkMRMLSubjectHierarchyNode::SafeDownCast(nodeObject);
   if (subjectHierarchyNode)
   {
-    qvtkConnect(subjectHierarchyNode, vtkMRMLSubjectHierarchyNode::SubjectHierarchyItemModifiedEvent, segmentationsPlugin, SLOT(onSubjectHierarchyItemModified(vtkObject*, void*)));
+    qvtkConnect(subjectHierarchyNode,
+                vtkMRMLSubjectHierarchyNode::SubjectHierarchyItemModifiedEvent,
+                segmentationsPlugin,
+                SLOT(onSubjectHierarchyItemModified(vtkObject*, void*)));
     qvtkConnect(subjectHierarchyNode,
                 vtkMRMLSubjectHierarchyNode::SubjectHierarchyItemAboutToBeRemovedEvent,
                 segmentationsPlugin,
