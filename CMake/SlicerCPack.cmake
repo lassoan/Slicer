@@ -331,6 +331,19 @@ endif()
 
 include(${Slicer_CMAKE_DIR}/SlicerBlockInstallExtensionPackages.cmake)
 
+if(UNIX AND NOT APPLE)
+  #------------------------------------------------------------------------------
+  # Remove run-paths that point outside the package (for example to a build tree)
+  #------------------------------------------------------------------------------
+  # HACK - For a given directory, "install(SCRIPT ...)" rule will be evaluated first,
+  #        let's make sure the following install rule is evaluated within its own directory.
+  #        Otherwise, the associated script will be executed before any other relevant install rules.
+  set(slicer_cpack_remove_external_rpaths_directory ${Slicer_BINARY_DIR}/CMake/SlicerCPackRemoveExternalRPaths)
+  file(WRITE ${slicer_cpack_remove_external_rpaths_directory}/CMakeLists.txt
+    "install(SCRIPT \"${Slicer_SOURCE_DIR}/CMake/SlicerCPackRemoveExternalRPaths.cmake\" COMPONENT Runtime)")
+  add_subdirectory(${slicer_cpack_remove_external_rpaths_directory} ${slicer_cpack_remove_external_rpaths_directory}-binary)
+endif()
+
 # -------------------------------------------------------------------------
 # Update CPACK_INSTALL_CMAKE_PROJECTS
 # -------------------------------------------------------------------------
@@ -362,7 +375,8 @@ if(NOT Slicer_INSTALL_NO_DEVELOPMENT)
   set(CPACK_INSTALL_CMAKE_PROJECTS "${CPACK_INSTALL_CMAKE_PROJECTS};${Slicer_BINARY_DIR};Slicer;Development;/")
 endif()
 
-# Installation of 'Runtime' should be last to ensure the 'SlicerCPackBundleFixup.cmake' is executed last.
+# Installation of 'Runtime' should be last to ensure that 'SlicerCPackBundleFixup.cmake' (macOS)
+# and 'SlicerCPackRemoveExternalRPaths.cmake' (Linux) are executed last.
 set(CPACK_INSTALL_CMAKE_PROJECTS "${CPACK_INSTALL_CMAKE_PROJECTS};${Slicer_BINARY_DIR};Slicer;Runtime;/")
 
 # -------------------------------------------------------------------------
